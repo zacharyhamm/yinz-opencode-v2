@@ -1,0 +1,162 @@
+[
+  {
+    "hook_event_name": "UserPromptSubmit",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "prompt": "inspect"
+  },
+  {
+    "hook_event_name": "UserPromptSubmit",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "prompt": "also check cwd"
+  },
+  {
+    "hook_event_name": "PreToolUse",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "tool_name": "Read",
+    "tool_use_id": "[\"ses_a\",\"m1\",\"c1\"]",
+    "tool_input": {
+      "file_path": "a"
+    }
+  },
+  {
+    "hook_event_name": "PreToolUse",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "tool_name": "Bash",
+    "tool_use_id": "[\"ses_a\",\"m2\",\"c1\"]",
+    "tool_input": {
+      "command": "pwd"
+    }
+  },
+  {
+    "hook_event_name": "PreToolUse",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "tool_name": "Bash",
+    "tool_use_id": "[\"ses_kid\",\"m1\",\"c1\"]",
+    "tool_input": {
+      "command": "ls"
+    },
+    "agent_id": "ses_kid",
+    "archive_only": true
+  },
+  {
+    "hook_event_name": "PermissionRequest",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "tool_name": "Bash",
+    "tool_use_id": "[\"ses_a\",\"m2\",\"c1\"]",
+    "tool_input": {
+      "command": "pwd"
+    }
+  },
+  {
+    "hook_event_name": "ElicitationResult",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1"
+  },
+  {
+    "hook_event_name": "PostToolUseFailure",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "tool_name": "Bash",
+    "tool_use_id": "[\"ses_a\",\"m2\",\"c1\"]",
+    "tool_input": {
+      "command": "pwd"
+    },
+    "error": "exit 1"
+  },
+  {
+    "hook_event_name": "PostToolUse",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "tool_name": "Read",
+    "tool_use_id": "[\"ses_a\",\"m1\",\"c1\"]",
+    "tool_input": {
+      "file_path": "a"
+    },
+    "tool_response": "body"
+  },
+  {
+    "hook_event_name": "PostToolUse",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "tool_name": "Bash",
+    "tool_use_id": "[\"ses_kid\",\"m1\",\"c1\"]",
+    "tool_input": {
+      "command": "ls"
+    },
+    "tool_response": "a",
+    "agent_id": "ses_kid",
+    "archive_only": true
+  },
+  {
+    "hook_event_name": "MessageDisplay",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "message_id": "m3:0",
+    "index": 0,
+    "final": true,
+    "delta": "done"
+  },
+  {
+    "hook_event_name": "PreInvocation",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1"
+  },
+  {
+    "hook_event_name": "Stop",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "last_assistant_message": "done",
+    "archive_only": true
+  },
+  {
+    "hook_event_name": "SessionStart",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "source": "resume"
+  }
+]

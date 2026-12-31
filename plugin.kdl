@@ -1,0 +1,7 @@
+runner "exec"
+command "./target/release/yinz-opencode"
+build "cargo" "build" "--release" "--locked" "--bin" "yinz-opencode"
+permissions "RunCommands"
+agent-provider "./provider.json"
+name "OpenCode v2"
+version "0.1.0"

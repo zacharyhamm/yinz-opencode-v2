@@ -1,0 +1,33 @@
+{
+  "kind": "opencode",
+  "executable": "opencode",
+  "aliases": ["opencode2"],
+  "launch": {
+    "prompt_args": ["--prompt={value}"],
+    "resume_args": ["--session", "{value}"],
+    "resume_last_args": ["--continue"],
+    "permissions": { "auto": ["--auto"], "skip": ["--auto"] },
+    "permission_descriptions": {
+      "auto": "Auto-approves; explicit denials stay",
+      "skip": "Auto-approves; explicit denials stay"
+    }
+  },
+  "restart": {
+    "values": ["--server", "--log-level"],
+    "switches": ["--standalone", "--auto", "--print-logs"],
+    "remove_values": ["--prompt", "-p", "--session", "-s"],
+    "remove_switches": ["--continue", "-c"],
+    "forbidden_commands": [
+      "upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp", "plugin", "models",
+      "stats", "mini", "run", "session", "service", "reload", "machine", "pair", "serve"
+    ],
+    "keep_positionals": true,
+    "max_positionals": 1
+  },
+  "input": {
+    "clear_key": "F20",
+    "submit_key": "Enter",
+    "submit_delay_ms": 150,
+    "command_prefixes": ["/", "!"]
+  }
+}

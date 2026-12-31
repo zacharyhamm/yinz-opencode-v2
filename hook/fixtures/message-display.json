@@ -1,0 +1,40 @@
+[
+  {
+    "hook_event_name": "MessageDisplay",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "message_id": "msg_progress:0",
+    "index": 0,
+    "final": true,
+    "delta": "Checking the files."
+  },
+  {
+    "hook_event_name": "MessageDisplay",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "message_id": "msg_reply:0",
+    "index": 0,
+    "final": true,
+    "delta": "First part.",
+    "archive_only": true
+  },
+  {
+    "hook_event_name": "MessageDisplay",
+    "session_id": "ses_a",
+    "cwd": "/work",
+    "model": "mock/m1",
+    "effort": "high",
+    "turn_id": "exec_1",
+    "message_id": "msg_reply:1",
+    "index": 0,
+    "final": true,
+    "delta": "Second part.",
+    "archive_only": true
+  }
+]
