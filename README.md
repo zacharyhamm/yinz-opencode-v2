@@ -9,14 +9,14 @@ Linux. It does not support OpenCode v1.
 
 ## Install
 
-You need Rust. Yinz builds the plugin when it first loads it.
+You need Git and Rust. Yinz downloads this repository, and builds the plugin when it first loads it.
 
 1. Add the plugin to `~/.config/yinz/config.kdl`. Put each line in the block of that name if you
    already have one.
 
    ```kdl
    plugins {
-       opencode location="file:~/yinz-opencode-v2/plugin.kdl" {
+       opencode repo="https://github.com/zacharyhamm/yinz-opencode-v2" entrypoint="plugin.kdl" {
            shared true
        }
    }
@@ -25,19 +25,37 @@ You need Rust. Yinz builds the plugin when it first loads it.
    }
    ```
 
-2. Install the hook on every machine where you run OpenCode, including SSH hosts:
+   This follows the default branch. Add `commit="…"` after `repo` to stay on one version.
+
+2. Download the plugin and install its hook:
 
    ```sh
-   yinz hooks install --agent ~/yinz-opencode-v2/plugin.kdl
+   yinz plugins install opencode
+   plugin=$(yinz plugins check opencode | sed -n 's/ checks successfully$//p')
+   yinz hooks install --agent "$plugin"
    ```
 
-   It writes `index.js` and `tui.js` to `~/.config/opencode/plugins/yinz/`. OpenCode finds them
-   there without a settings change.
+   The second line finds where Yinz put the plugin, because `--agent` needs a path. The hook goes to
+   `~/.config/opencode/plugins/yinz/`, where OpenCode finds it without a settings change.
 
-3. Start a new Yinz session, and restart any OpenCode that is already open.
+3. Start a new Yinz session, and restart any OpenCode that is already open. The first start takes
+   about a minute, until the plugin is built.
 
-`yinz hooks status --agent …` shows whether the hook is current. `yinz hooks uninstall --agent …`
-removes it.
+If you run OpenCode on other machines over SSH, do steps 1 and 2 there too.
+
+`yinz hooks status --agent "$plugin"` shows whether the hook is current, and
+`yinz hooks uninstall --agent "$plugin"` removes it.
+
+### Update
+
+```sh
+yinz plugins update opencode
+plugin=$(yinz plugins check opencode | sed -n 's/ checks successfully$//p')
+yinz hooks install --agent "$plugin"
+yinz plugins reload opencode
+```
+
+Then restart OpenCode. Each version has its own path, so set `plugin` again after an update.
 
 ## Use
 
@@ -64,8 +82,8 @@ The `auto` and `skip` permission modes both start OpenCode with `--auto`.
   results. Commands that OpenCode starts as persistent, such as servers, do not count.
 - **Drafts.** `yinz agent clear-draft` can clear what is left in the prompt box. The hook tells Yinz
   whether there is a draft, never what it says.
-- **Skills.** `yinz skills install --agent ~/yinz-opencode-v2/plugin.kdl` installs Yinz's skills in
-  `~/.config/opencode/skills`.
+- **Skills.** `yinz skills install --agent "$plugin"` installs Yinz's skills in
+  `~/.config/opencode/skills`. [Install](#install) shows how to set `plugin`.
 
 ## Good to know
 
@@ -80,12 +98,26 @@ The `auto` and `skip` permission modes both start OpenCode with `--auto`.
   gives them a meaning. F11 clears the draft, closes an open dialog and leaves `!` shell mode;
   OpenCode's own Ctrl+C quits when the prompt is empty. F12 submits; Enter would pick a suggestion
   after an `@` mention, or approve a permission request. Without the current hook, prompts are typed
-  but not submitted, so repeat step 2 and restart OpenCode after an update.
+  but not submitted, so install the hook again and restart OpenCode after an [update](#update).
 - **`--auto`.** OpenCode briefly asks before it approves by itself. The hook therefore reports such a
   request only after 3 seconds, or at once if OpenCode marks it as one for a person.
 - **Subagents** count as part of the conversation that started them.
 
 ## Develop
+
+To run your own copy, clone it and use its path in `config.kdl`:
+
+```sh
+git clone https://github.com/zacharyhamm/yinz-opencode-v2 ~/yinz-opencode-v2
+```
+
+```kdl
+plugins {
+    opencode location="file:~/yinz-opencode-v2/plugin.kdl" {
+        shared true
+    }
+}
+```
 
 | Path | Contents |
 | --- | --- |
