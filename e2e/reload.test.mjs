@@ -1,7 +1,7 @@
 // The hook, the plugin or the server restarts while OpenCode is open. These disturb every pane in
 // the sandbox, so they run one at a time.
 import { readFileSync, writeFileSync } from "node:fs"
-import { gate, hold, question, say, shell } from "./lib/model.mjs"
+import { gate, hold, question, say, shell, subagent } from "./lib/model.mjs"
 import { assert, sleep, suite, until } from "./lib/scenario.mjs"
 
 const start = (pane, text) => pane.prompt(text, { wait: false })
@@ -56,6 +56,23 @@ suite("hook reloads", { concurrency: 1 }, (scenario) => {
     g.open()
     await pane.state("Idle")
     assert.equal((await pane.wait(submission_id)).outcome, "completed")
+  })
+
+  scenario("a subagent that still runs stays known", async ({ spawn, model, reloadHook }) => {
+    const pane = await spawn()
+    const g = gate()
+    const work = async () => !!(await pane.status()).entry.background
+    model.on("BG-KID", hold(g))
+    model.on("BG-TOP", subagent("BG-KID"), say("waiting"))
+    await start(pane, "BG-TOP")
+    await g.reached
+    await pane.state("Idle")
+    await until(work, "the work", { explain: pane.describe })
+    await reload(pane, reloadHook)
+    assert.equal(await work(), true)
+    g.open()
+    await until(async () => !await work(), "the work to end", { explain: pane.describe })
+    await pane.agrees()
   })
 
   scenario("removing the hook ends the agent in Yinz", async ({ spawn, box }) => {

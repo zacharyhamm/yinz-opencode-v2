@@ -118,25 +118,128 @@ suite("prompts", {}, (scenario) => {
     assert.equal(turns.size, 12)
   })
 
-  scenario("Yinz refuses a prompt while OpenCode is busy or waiting", async ({ spawn, model }) => {
+  scenario("a prompt to a busy agent joins its turn", async ({ spawn, model, api, answer }) => {
     const pane = await spawn()
     const g = gate()
-    model.on("LONG", async (reply) => { reply.say("hm"); await g.wait(); await shell("echo hi")(reply) })
-    const { submission_id } = await pane.prompt("LONG", { wait: false })
+    model.on("LONG-TURN", async (reply) => { reply.say("hm"); await g.wait(); await shell("true")(reply) }, say("first answer"))
+    model.on("AND ALSO", say("answer to both"))
+    const first = await pane.prompt("LONG-TURN", { wait: false })
     await g.reached
     await pane.agrees()
-    const busy = await pane.prompt("interrupting", { timeout: "2s" })
-    assert.equal(busy.outcome, "rejected")
+    // Yinz delivers it at once. OpenCode takes it up before it asks the model again.
+    const second = pane.prompt("AND ALSO this", { timeout: "20s" })
+    const { session } = await pane.status()
+    await until(async () => (await api("GET", `/session/${session}/inbox`)).length, "the prompt to arrive", { explain: pane.describe })
     g.open()
     await pane.state("Waiting")
-    const waiting = await pane.prompt("interrupting", { timeout: "2s" })
-    assert.equal(waiting.outcome, "rejected")
+    // Not with a key: Yinz cannot tell what someone types before the prompt is taken up.
+    await answer((await pane.truth()).permissions[0], pane.cwd)
+    assert.equal((await second).outcome, "completed")
+    assert.equal((await pane.wait(first.submission_id)).outcome, "completed")
+    assert.deepEqual(prompts(pane), ["LONG-TURN", "AND ALSO this"])
+    const turns = new Set(pane.hooks().filter((hook) => hook.prompt).map((hook) => hook.turn_id))
+    assert.equal(turns.size, 1)
+    assert.ok(!pane.names().includes("Interrupt"))
+    assert.equal(pane.hooks().findLast((hook) => hook.hook_event_name === "Stop").last_assistant_message, "answer to both")
+    await pane.agrees()
+  })
+
+  for (const [what, draft] of [["a draft", "half a thought"], ["shell mode", "!ls"], ["open suggestions", "/mod"]]) {
+    scenario(`a prompt to a busy agent replaces ${what} without stopping the turn`, async ({ spawn, model }) => {
+      const pane = await spawn()
+      const g = gate()
+      const [long, next] = [`MID ${what}`, `NEXT ${what}`]
+      model.on(long, hold(g))
+      model.on(next, say("second answer"))
+      const first = await pane.prompt(long, { wait: false })
+      await g.reached
+      await pane.type(draft)
+      await sleep(400)
+      const second = pane.prompt(next, { timeout: "20s" })
+      await sleep(1_200)
+      assert.equal((await pane.agrees()).state, "Busy")
+      g.open()
+      assert.equal((await second).outcome, "completed")
+      assert.equal((await pane.wait(first.submission_id)).outcome, "completed")
+      assert.deepEqual(prompts(pane), [long, next])
+      assert.ok(!pane.names().includes("Interrupt"))
+      await pane.agrees()
+    })
+  }
+
+  scenario("Yinz refuses a prompt while OpenCode waits for a person", async ({ spawn, model }) => {
+    const pane = await spawn()
+    model.on("ASKS", shell("echo hi"))
+    const { submission_id } = await pane.prompt("ASKS", { wait: false })
+    await pane.state("Waiting")
+    assert.equal((await pane.prompt("interrupting", { timeout: "2s" })).outcome, "rejected")
     assert.ok((await pane.screen()).includes("Permission required"))
     await pane.keys("Enter")
     await pane.state("Idle")
     assert.equal((await pane.wait(submission_id)).outcome, "completed")
-    assert.deepEqual(prompts(pane), ["LONG"])
+    assert.deepEqual(prompts(pane), ["ASKS"])
   })
+
+  scenario("the reset command starts a conversation that Yinz can prompt", async ({ spawn, model, api }) => {
+    const pane = await spawn()
+    model.on("WHO AM I", (reply) => reply.say(`messages ${model.requests.at(-1).messages.filter((message) => message.role === "user").length}`))
+    await pane.prompt("remember this")
+    const { session } = await pane.status()
+    const reset = await pane.prompt("/new")
+    assert.equal(reset.outcome, "target_changed", JSON.stringify(reset))
+    const next = (await pane.agrees()).session
+    assert.notEqual(next, session)
+    assert.equal((await pane.prompt("WHO AM I")).outcome, "completed")
+    await pane.agrees()
+    assert.equal(pane.hooks().findLast((hook) => hook.hook_event_name === "Stop").last_assistant_message, "messages 1")
+    // Resetting again and again leaves no empty conversations behind.
+    const count = async () => (await api("GET", `/session?directory=${encodeURIComponent(pane.cwd)}&limit=100`)).length
+    const before = await count()
+    for (let i = 0; i < 3; i++) {
+      await pane.prompt("/new")
+      await pane.renewed()
+    }
+    await until(async () => await count() <= before + 1, "unused conversations to be removed", { explain: count })
+    await pane.renewed()
+    assert.equal((await pane.prompt("still works")).outcome, "completed")
+  })
+
+  scenario("a new conversation keeps an agent that was selected but not used yet", async ({ spawn, api }) => {
+    const pane = await spawn()
+    await pane.prompt("hello")
+    await pane.keys("Shift Tab")
+    await pane.shows("Plan · ")
+    await pane.prompt("/new")
+    await pane.renewed()
+    assert.equal((await pane.prompt("make a plan")).outcome, "completed")
+    const { session } = await pane.status()
+    assert.equal((await api("GET", `/session/${session}`)).agent, "plan")
+    await pane.agrees()
+  })
+
+  for (const [what, draft, shows] of [["a draft", "half a thought", "half a thought"], ["shell mode", "!ls -la", "ls -la"], ["nothing", "", ""], ["a draft with a marker", "yz01234567 is not mine", "is not mine"]]) {
+    scenario(`clear-draft clears ${what}`, async ({ spawn, json }) => {
+      const pane = await spawn()
+      await pane.prompt("hello")
+      if (draft) await pane.type(draft)
+      const status = await until(async () => {
+        const { entry } = await pane.status()
+        return entry.clear_draft_supported && entry
+      }, "support for clearing", { explain: pane.describe })
+      if (shows) await pane.shows(shows)
+      await sleep(3_200)
+      const { entry } = await pane.status()
+      const result = await json(["agent", "clear-draft", pane.id, "--conversation", entry.agent.session_id,
+        "--input-revision", String(entry.input_revision), "--confirm-discard", "--timeout", "8s", "--json"])
+      assert.equal(result.outcome, "ok", `${JSON.stringify(result)}\n${await pane.describe()}\n${JSON.stringify(status)}`)
+      assert.equal((await pane.status()).ready, true)
+      if (shows) assert.ok(!(await pane.screen()).includes(shows))
+      assert.equal((await pane.prompt("after")).outcome, "completed")
+      assert.deepEqual(prompts(pane), ["hello", "after"])
+      // Yinz learns whether there is a draft, never what it says.
+      assert.ok(!JSON.stringify(pane.hooks()).includes("half a thought"))
+    })
+  }
 
   scenario("a prompt typed during a turn is archived with that turn", async ({ spawn, model }) => {
     const pane = await spawn()

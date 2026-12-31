@@ -22,26 +22,14 @@ fn registers_the_provider_on_load() -> Result<(), yinz_plugin_sdk::Error> {
 }
 
 #[test]
-fn provider_json_matches_its_sources() {
+fn provider_json_matches_its_base() {
+    // hook/build.test.mjs compares the hooks.
     assert!(PROVIDER.len() <= 65_536);
     let mut expected: AgentProvider =
         serde_json::from_str(include_str!("../provider.base.json")).expect("base provider");
     let actual = provider().expect("valid provider");
     expected.hooks = actual.hooks.clone();
     assert_eq!(actual, expected, "run node scripts/build-provider.mjs");
-    let content: Vec<_> = actual
-        .hooks
-        .iter()
-        .map(|hook| hook.content.as_str())
-        .collect();
-    assert_eq!(
-        content,
-        [
-            include_str!("../hook/index.js"),
-            include_str!("../hook/tui.js")
-        ],
-        "run node scripts/build-provider.mjs"
-    );
 }
 
 #[test]

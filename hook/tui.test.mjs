@@ -8,7 +8,10 @@ const source = readFileSync(new URL("tui.js", import.meta.url), "utf8")
   .replace("__YINZ_BIN__", '"yinz"')
   .replace("__TOKEN_ENV__", '"YINZ_REMOTE_PANE_TOKEN"')
 const load = (text) => import("data:text/javascript," + encodeURIComponent(text))
-const { bindKeys, createTracker, openConversation, opensConversation, serialize, default: plugin } = await load(source)
+const {
+  bindKeys, chooseModel, createOffers, createTracker, launchOptions, openConversation, openingPrompt, opensConversation, sendPrompt, serialize,
+  toAnswer, toPermission, toQuestions, watchComposer, default: plugin,
+} = await load(source)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const permission = (sessionID, id) => ({ sessionID, id, action: "shell", resources: [id] })
@@ -38,7 +41,8 @@ function fixture(route = { type: "home" }) {
   }
   const tracker = createTracker({
     ctx, send: (hook) => sent.push(JSON.parse(JSON.stringify(hook))),
-    permissionDelay: 20, busyDelay: 20, opening: () => state.opening,
+    permissionDelay: 20, busyDelay: 20, opening: (route) => route.type === "home" && state.opening,
+    fresh: (id) => state.fresh === id, offer: (wait, conversation) => state.offer?.(wait, conversation),
   })
   let serial = 0
   const event = (type, data, location) => tracker.handle({ id: `evt_${++serial}`, type, data, location })
@@ -492,8 +496,8 @@ test("a subagent's tools are archived and its requests wait in the parent", asyn
   f.prompt("ses_kid", "internal")
   f.call("ses_kid", "c1", "shell", { command: "ls" })
   f.event("session.text.ended", { sessionID: "ses_kid", assistantMessageID: "m", ordinal: 0, text: "internal" })
-  assert.deepEqual(f.names(), ["PreToolUse"])
-  assert.deepEqual([f.sent[0].session_id, f.sent[0].agent_id, f.sent[0].archive_only], ["ses_a", "ses_kid", true])
+  assert.deepEqual(f.names(), ["BackgroundWork", "PreToolUse"])
+  assert.deepEqual([f.sent[1].session_id, f.sent[1].agent_id, f.sent[1].archive_only], ["ses_a", "ses_kid", true])
   f.take()
   f.event("permission.asked", { id: "p1", sessionID: "ses_kid", action: "shell", resources: ["ls"] })
   await sleep(40)
@@ -501,6 +505,7 @@ test("a subagent's tools are archived and its requests wait in the parent", asyn
   f.event("permission.replied", { sessionID: "ses_kid", requestID: "p1", reply: "once" })
   // The parent's turn had already ended, so it goes back to idle.
   assert.deepEqual(f.names(), ["PermissionRequest", "SessionStart"])
+  assert.deepEqual(f.sent[1].background_work, { state: "ended" })
   assert.equal(f.sent[0].session_id, "ses_a")
 })
 
@@ -1430,7 +1435,7 @@ test("only a verified empty eager conversation is removed, regardless of other s
   await f.discard()
   const target = { sessionID: "ses_a" }
   assert.deepEqual(f.reads, {
-    messages: { ...target, limit: 1 }, children: { parentID: "ses_a", limit: 1 },
+    messages: { ...target, limit: 20 }, children: { parentID: "ses_a", limit: 1 },
     inbox: target, active: undefined, permissions: target, forms: target,
   })
   assert.deepEqual(f.removed, [target])
@@ -1451,6 +1456,21 @@ test("server-side history, children and pending work survive a disconnect with n
     await f.discard()
     assert.deepEqual(f.removed, [], name)
     assert.equal(f.listening(), false)
+  }
+})
+
+test("a conversation in which only the model or agent was chosen is unused", async () => {
+  const chosen = { id: "msg_1", type: "model-switched" }
+  const cursor = { previous: "a", next: "b" }
+  for (const [data, removed] of [
+    [[chosen, { id: "msg_2", type: "agent-switched" }], true],
+    [[chosen, { id: "msg_2", type: "shell" }], false],
+    [Array.from({ length: 20 }, () => chosen), false],
+  ]) {
+    const f = await eagerConversation()
+    f.server.messages = { data, cursor }
+    await f.discard()
+    assert.equal(f.removed.length === 1, removed, JSON.stringify(data.slice(0, 2)))
   }
 })
 
@@ -1535,6 +1555,22 @@ function startEagerPlugin(f) {
   }, () => plugin.setup(f.ctx))
 }
 
+test("the second signal of a closed pane does not reach OpenCode, which would quit at once", async (t) => {
+  t.after(() => process.removeAllListeners("SIGHUP"))
+  const f = screenFixture()
+  let signals = 0
+  process.on("SIGHUP", () => signals++)
+  const before = process.listenerCount("SIGHUP")
+  await startEagerPlugin(f)()
+  assert.equal(process.listenerCount("SIGHUP"), before, "a reload leaves nothing behind")
+  const shutdown = startEagerPlugin(f)
+  process.emit("SIGHUP")
+  process.emit("SIGHUP")
+  assert.equal(signals, 1)
+  f.ctx.renderer.isDestroyed = true
+  await shutdown()
+})
+
 test("shutdown waits for eager creation and verifies the late session exactly once without UI work", async () => {
   for (const outcome of ["empty", "used", "unavailable", "failed"]) {
     const f = eagerFixture()
@@ -1554,7 +1590,7 @@ test("shutdown waits for eager creation and verifies the late session exactly on
     assert.deepEqual(f.calls, ["listen", "unlisten"])
     assert.equal(f.listening(), false)
     assert.deepEqual(f.removed, outcome === "empty" ? [{ sessionID: "ses_a" }] : [], outcome)
-    if (outcome === "used") assert.deepEqual(f.reads.messages, { sessionID: "ses_a", limit: 1 })
+    if (outcome === "used") assert.deepEqual(f.reads.messages, { sessionID: "ses_a", limit: 20 })
   }
 })
 
@@ -1607,6 +1643,119 @@ test("a plugin reload hands the unused conversation on screen to the next instan
   assert.equal(f.removed.length, 1)
 })
 
+/** An eager plugin whose screen the test moves. `created` holds the requests for new conversations. */
+function screenFixture() {
+  const f = eagerFixture()
+  const screen = { route: { type: "home" } }
+  const created = []
+  const toasts = []
+  f.ctx.renderer = { isDestroyed: false }
+  f.ctx.ui.toast = { show: (toast) => toasts.push(toast) }
+  f.ctx.ui.router.current = () => screen.route
+  f.ctx.ui.router.navigate = (next) => { screen.route = next }
+  f.ctx.data.session = { get: (id) => ({ id, agent: "build" }), status: () => "idle", sync: async () => {} }
+  f.client.session.create = async (params) => { created.push(params); return { id: `ses_${created.length}` } }
+  return { ...f, screen, created, toasts }
+}
+
+test("a new conversation leaves the agent to OpenCode, which knows the one that is selected", async (t) => {
+  const f = screenFixture()
+  f.ctx.ui.model.current = () => ({ providerID: "mock", modelID: "m1", variant: "high" })
+  const shutdown = startEagerPlugin(f)
+  await sleep(150)
+  f.screen.route = { type: "home" }
+  await sleep(250)
+  assert.deepEqual(f.screen.route, { type: "session", sessionID: "ses_2" })
+  assert.deepEqual(f.created[1], { location: { directory: "/work" }, model: { providerID: "mock", id: "m1", variant: "high" } })
+  f.ctx.renderer.isDestroyed = true
+  await shutdown()
+  assert.deepEqual(f.removed, [{ sessionID: "ses_1" }, { sessionID: "ses_2" }])
+})
+
+test("a conversation that OpenCode left because the connection dropped is shown again", async () => {
+  for (const text of ["", "typed meanwhile"]) {
+    const f = screenFixture()
+    let listener
+    f.ctx.data.listen = (callback) => { listener = callback; return () => {} }
+    const shutdown = startEagerPlugin(f)
+    await sleep(150)
+    f.client.session.create = async () => { throw new Error("ECONNRESET") }
+    f.ctx.renderer.currentFocusedRenderable = { traits: { role: "prompt" }, plainText: text }
+    for (let drop = 0; drop < 2; drop++) {
+      f.screen.route = { type: "home" }
+      await sleep(250)
+      assert.deepEqual(f.screen.route, { type: "home" })
+      listener({ details: { type: "server.connected", data: {} } })
+      assert.deepEqual(f.screen.route, text ? { type: "home" } : { type: "session", sessionID: "ses_1" })
+    }
+    f.ctx.renderer.isDestroyed = true
+    await shutdown()
+    assert.equal(f.created.length, 1)
+  }
+})
+
+test("a conversation that is still being opened after a reset is removed on exit", async () => {
+  const f = screenFixture()
+  const shutdown = startEagerPlugin(f)
+  await sleep(150)
+  const creation = Promise.withResolvers()
+  f.client.session.create = () => creation.promise
+  f.screen.route = { type: "home" }
+  await sleep(150)
+  f.ctx.renderer.isDestroyed = true
+  const closing = shutdown()
+  creation.resolve({ id: "ses_late" })
+  await closing
+  assert.deepEqual(f.removed.map((item) => item.sessionID).sort(), ["ses_1", "ses_late"])
+})
+
+/** Start as `opencode ...args` with the model of the launch in the environment, in a process of its own. */
+async function launched(t, f, args = []) {
+  const launchedMark = Symbol.for("yinz-opencode.launched")
+  delete globalThis[launchedMark]
+  const { argv } = process
+  t.after(() => {
+    delete globalThis[launchedMark]
+    process.argv = argv
+  })
+  process.argv = ["bun", "opencode", ...args]
+  return () => withEnvironment({ OPENCODE_YINZ_MODEL: "mock/m1", OPENCODE_YINZ_EFFORT: undefined }, () => startEagerPlugin(f))
+}
+
+test("an opening prompt that cannot be sent is not lost in silence", async (t) => {
+  const f = screenFixture()
+  f.client.model = { list: async () => ({ data: [{ providerID: "mock", id: "m1" }] }) }
+  f.client.session.switchModel = async () => {}
+  f.client.session.prompt = async () => { throw new Error("offline") }
+  f.ctx.data.session.create = () => ({ id: "ses_p", request: Promise.resolve() })
+  const start = await launched(t, f, ["--prompt=hi"])
+  const shutdown = start()
+  await sleep(50)
+  assert.deepEqual(f.toasts.map(({ title, message }) => [title, message]), [["Opening prompt not sent", "offline"]])
+  f.ctx.renderer.isDestroyed = true
+  await shutdown()
+})
+
+test("a reload during the launch still chooses the model, one after it does not", async (t) => {
+  const f = screenFixture()
+  const switched = []
+  f.client.model = { list: async () => ({ data: [{ providerID: "mock", id: "m1" }] }) }
+  f.client.session.switchModel = async ({ sessionID }) => { switched.push(sessionID) }
+  const start = await launched(t, f)
+  const first = start()
+  const closing = first()
+  const second = start()
+  await sleep(50)
+  await closing
+  assert.deepEqual(switched, ["ses_2"])
+  await second()
+  const third = start()
+  await sleep(50)
+  assert.deepEqual(switched, ["ses_2"])
+  f.ctx.renderer.isDestroyed = true
+  await third()
+})
+
 test("an eager conversation opens in the workspace on screen", async () => {
   const f = eagerFixture()
   const requests = []
@@ -1650,7 +1799,7 @@ async function reporter(t, script, edit = (text) => text) {
 test("a report that Yinz did not accept is sent again, in order", async (t) => {
   const f = await reporter(t, "if [ ! -e failed ]; then touch failed; exit 1; fi\ncat >> reports", (text) => text.replace("[250, 1_000]", "[20, 20]"))
   const shutdown = f.start()
-  await sleep(200)
+  for (let i = 0; i < 100 && !f.names().length; i++) await sleep(20)
   assert.deepEqual(f.names(), ["SessionStart"])
   await shutdown()
   assert.deepEqual(f.names(), ["SessionStart", "SessionEnd"])
@@ -1695,4 +1844,427 @@ test("outside a Yinz pane the plugin does nothing", () => {
   withEnvironment({ YINZ_PANE_REF: undefined, YINZ_REMOTE_PANE_TOKEN: undefined }, () => {
     assert.equal(plugin.setup({}), undefined)
   })
+})
+
+const job = (id, sessionID, status, extra) => ({ info: { id, sessionID, kind: "subagent", status, ...extra } })
+const work = (hooks) => hooks.filter((hook) => hook.background_work)
+  .map((hook) => [hook.hook_event_name, hook.background_work.task_ids?.join() ?? "ended"])
+const result = (childID) => ({ type: "synthetic", payload: { text: "<background-result>", metadata: { source: "subagent", childID } } })
+
+test("a subagent stays known from the parent's stop until the turn that uses its result", async () => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  f.create("ses_kid", "ses_a")
+  f.event("experimental.job.updated", job("ses_kid", "ses_a", "running"))
+  f.event("session.execution.started", { sessionID: "ses_kid" })
+  assert.deepEqual(work(f.sent), [], "the turn's next report says so")
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  assert.deepEqual(work(f.take()), [["Stop", "ses_kid"]])
+  f.event("session.execution.succeeded", { sessionID: "ses_kid" })
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: result("ses_kid") })
+  f.event("experimental.job.updated", job("ses_kid", "ses_a", "completed"))
+  assert.deepEqual(f.sent, [], "the result still starts a turn")
+  f.event("session.execution.started", { sessionID: "ses_a" })
+  f.event("session.inbox.delivered", { sessionID: "ses_a", inboxID: "msg_r" })
+  assert.deepEqual(f.names(), ["PreInvocation"])
+  assert.deepEqual(work(f.sent), [["PreInvocation", "ended"]])
+  assert.ok(f.sent[0].turn_id)
+})
+
+test("work does not end between the end of a job and the news of its result", async (t) => {
+  const f = await conversation()
+  const start = () => f.event("experimental.job.updated", job("sh_1", "ses_a", "running", { kind: "shell" }))
+  const end = () => f.event("experimental.job.updated", job("sh_1", "ses_a", "completed", { kind: "shell" }))
+  const output = { type: "synthetic", payload: { text: "<background-result>", metadata: { source: "shell", shellID: "sh_1", jobID: "sh_1" } } }
+  start()
+  assert.deepEqual(work(f.take()), [["BackgroundWork", "sh_1"]])
+  end()
+  f.tracker.sync()
+  assert.deepEqual(f.sent, [])
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: output })
+  f.event("session.execution.started", { sessionID: "ses_a" })
+  f.event("session.inbox.delivered", { sessionID: "ses_a", inboxID: "msg_r" })
+  assert.deepEqual(work(f.take()), [["PreInvocation", "ended"]])
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  f.take()
+  // One whose result never comes, as when the agent read it itself, does not count forever.
+  start()
+  end()
+  f.take()
+  const now = Date.now
+  t.after(() => { Date.now = now })
+  Date.now = () => now() + 4_000
+  f.tracker.sync()
+  assert.deepEqual(work(f.sent), [["BackgroundWork", "ended"]])
+})
+
+test("work between turns is reported on a hook of its own, and only this conversation's", async () => {
+  const f = await conversation()
+  f.create("ses_other")
+  f.event("experimental.job.updated", job("sh_other", "ses_other", "running"))
+  f.event("experimental.job.updated", job("sh_server", "ses_a", "running", { persistent: true }))
+  assert.deepEqual(f.sent, [])
+  f.event("experimental.job.updated", job("sh_1", "ses_a", "running"))
+  f.event("experimental.job.updated", job("sh_1", "ses_a", "cancelled"))
+  assert.deepEqual(work(f.sent), [["BackgroundWork", "sh_1"], ["BackgroundWork", "ended"]])
+  assert.deepEqual(f.names(), ["BackgroundWork", "BackgroundWork"])
+})
+
+test("a result that starts no turn does not count forever", async (t) => {
+  const f = await conversation()
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: result("ses_kid") })
+  assert.deepEqual(work(f.take()), [["BackgroundWork", "ses_kid"]])
+  f.tracker.sync()
+  assert.deepEqual(f.sent, [])
+  const now = Date.now
+  t.after(() => { Date.now = now })
+  Date.now = () => now() + 11_000
+  f.tracker.sync()
+  assert.deepEqual(work(f.sent), [["BackgroundWork", "ended"]])
+})
+
+test("a result that waited for the end of a long turn still has time to start its own", async (t) => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: result("ses_kid") })
+  const now = Date.now
+  t.after(() => { Date.now = now })
+  Date.now = () => now() + 11_000
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  assert.deepEqual(work(f.take()).at(-1), ["Stop", "ses_kid"])
+  f.tracker.sync()
+  assert.deepEqual(f.sent, [])
+})
+
+test("a list that was read too early revives no result, and an event keeps what a list said", async () => {
+  const f = await conversation()
+  const inbox = Promise.withResolvers()
+  f.client.session.inbox = { list: () => inbox.promise }
+  // Nobody has told us about the parent of `ses_far`.
+  f.client.experimental = { job: { list: async () => [job("sh_far", "ses_far", "running").info] } }
+  f.event("server.connected", {})
+  await sleep(0)
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: result("ses_kid") })
+  f.event("session.inbox.delivered", { sessionID: "ses_a", inboxID: "msg_r" })
+  inbox.resolve([{ id: "msg_r", ...result("ses_kid") }])
+  await sleep(20)
+  f.tracker.sync()
+  assert.equal(work(f.sent).at(-1)?.[1], "sh_far")
+  f.take()
+  f.event("experimental.job.updated", job("sh_far", "ses_far", "running"))
+  assert.deepEqual(f.sent, [])
+})
+
+test("a job that an event named first belongs to the conversation whose list has it", async () => {
+  const f = await conversation()
+  f.client.session.inbox = { list: async () => [] }
+  f.client.experimental = { job: { list: async () => [job("sh_far", "ses_far", "running").info] } }
+  f.event("experimental.job.updated", job("sh_far", "ses_far", "running"))
+  assert.deepEqual(f.sent, [], "nobody has told us about the parent of `ses_far`")
+  f.event("server.connected", {})
+  await sleep(20)
+  f.tracker.sync()
+  assert.equal(work(f.sent).at(-1)?.[1], "sh_far")
+})
+
+test("the output of a command that a person ran is not work, that of a background command is", async () => {
+  const f = await conversation()
+  const output = (shellID, jobID) => ({ type: "synthetic", payload: { text: "<background-result>", metadata: { source: "shell", shellID, jobID } } })
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_1", item: output("sh_typed") })
+  assert.deepEqual(f.sent, [])
+  f.event("experimental.job.updated", job("sh_job", "ses_a", "running", { kind: "shell" }))
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_2", item: output("sh_job", "sh_job") })
+  f.event("experimental.job.updated", job("sh_job", "ses_a", "completed", { kind: "shell" }))
+  assert.deepEqual(work(f.sent), [["BackgroundWork", "sh_job"]], "until the turn that uses it")
+})
+
+test("jobs that ended or started during a lost connection are found again", async () => {
+  const f = await conversation()
+  f.event("experimental.job.updated", job("gone", "ses_a", "running"))
+  f.event("experimental.job.updated", job("done", "ses_a", "running"))
+  f.take()
+  f.client.session.inbox = { list: async () => [] }
+  f.client.experimental = { job: { list: async (query) => {
+    assert.deepEqual(query, { sessionID: "ses_a", descendants: true })
+    return [job("done", "ses_a", "completed").info, job("new", "ses_a", "running").info]
+  } } }
+  f.event("server.connected", {})
+  await sleep(20)
+  f.tracker.sync()
+  assert.deepEqual(work(f.sent).at(-1)?.[1], "new")
+})
+
+test("the composer is reported once Yinz knows the conversation, and without its text", async () => {
+  const f = fixture()
+  f.tracker.compose({ state: "empty" })
+  f.tracker.sync()
+  assert.deepEqual(f.names(), ["SessionStart"], "the home screen has no conversation")
+  f.show("ses_a")
+  f.create("ses_a")
+  await sleep(0)
+  assert.deepEqual(f.sent.at(-1), { hook_event_name: "Composer", session_id: "ses_a", composer: { state: "empty" } })
+  f.take()
+  f.tracker.compose({ state: "empty" })
+  assert.deepEqual(f.sent, [])
+})
+
+test("the composer's watcher sees drafts, attachments of text, shell mode and Yinz's marker", async () => {
+  const reports = []
+  const composer = { traits: { role: "prompt" }, plainText: "" }
+  const ctx = { renderer: { currentFocusedRenderable: composer } }
+  const look = watchComposer(ctx, (report) => reports.push(report), 30)
+  const show = (text, status) => { composer.plainText = text; composer.traits.status = status; look() }
+  show("")
+  show("a prompt that Yinz types")
+  show("")
+  assert.deepEqual(reports.splice(0), [{ state: "empty" }], "a prompt that is gone at once is no draft")
+  show("my draft")
+  await sleep(40)
+  look()
+  assert.deepEqual(reports.splice(0), [{ state: "not_empty" }])
+  show("my yz0123abcd draft")
+  assert.deepEqual(reports.splice(0), [{ state: "not_empty", marker: "yz0123abcd" }])
+  // A dialog has the focus, and its input is not the composer.
+  ctx.renderer.currentFocusedRenderable = { traits: {}, plainText: "yz99999999" }
+  show("")
+  assert.deepEqual(reports.splice(0), [{ state: "empty", marker: "yz0123abcd" }])
+  show("", "SHELL")
+  await sleep(40)
+  look()
+  assert.deepEqual(reports.splice(0), [{ state: "not_empty", marker: "yz0123abcd" }])
+  show("yz0123abcd yzaaaabbbb")
+  assert.equal(reports.at(-1).marker, "yzaaaabbbb")
+})
+
+test("the submit key runs the terminal's own commands instead of sending them to the model", () => {
+  const dispatched = []
+  let bindings
+  const composer = { plainText: "" }
+  const ctx = {
+    ui: { slot() {}, dialog: { clear() {} } }, renderer: { currentFocusedRenderable: composer },
+    keymap: {
+      layer: (define) => { bindings = define().commands }, dispatch: (id) => dispatched.push(id),
+      commands: () => [{ id: "session.new", slash: { name: "new" } }, { id: "session.rename", slash: { name: "rename", arguments: true } },
+        { id: "session.list", slash: { name: "sessions", aliases: ["resume"] } }, { id: "other" }],
+    },
+  }
+  bindKeys(ctx)
+  const submit = (text) => {
+    composer.plainText = text
+    bindings[1].run()
+    return dispatched.splice(0).at(-1)
+  }
+  assert.equal(submit("/new"), "session.new")
+  assert.equal(submit("/resume "), "session.list")
+  for (const text of ["/rename", "/new thing", "/unknown", "see /new", "new"]) assert.equal(submit(text), "prompt.submit", text)
+})
+
+const select = (fields) => ({ id: "frm_1", sessionID: "ses_a", fields })
+const colors = [{ value: "r", label: "Red", description: "warm" }, { value: "b", label: "Blue" }]
+
+test("forms become questions and answers become forms", () => {
+  const form = select([
+    { key: "one", type: "string", title: "Color", description: "Which?", options: colors },
+    { key: "many", type: "multiselect", options: colors, custom: true },
+    { key: "name", type: "string", title: "Your name" },
+    { key: "sure", type: "boolean", description: "Sure?" },
+    { key: "count", type: "integer", description: "How many?" },
+  ].map((field) => ({ ...field, required: true })))
+  const { questions } = toQuestions(form)
+  assert.deepEqual(questions[0], {
+    id: "one", header: "Color", question: "Which?", multiple: false, custom: false,
+    options: [{ label: "Red", description: "warm" }, { label: "Blue" }],
+  })
+  assert.deepEqual(questions.map(({ question, multiple, custom, options }) => [question, multiple, custom, options.length]), [
+    ["Which?", false, false, 2], ["many", true, true, 2], ["Your name", false, true, 0], ["Sure?", false, false, 2], ["How many?", false, true, 0],
+  ])
+  const said = (choices, text = null) => ({ choices, text })
+  assert.deepEqual(toAnswer(form, {
+    one: said(["Blue"]), many: said(["Red", "Blue"], "Green"), name: said([], "Zed"), sure: said(["No"]), count: said([], " 3 "),
+  }), { one: "b", many: ["r", "b", "Green"], name: "Zed", sure: false, count: 3 })
+})
+
+test("a server's form says what it is about, and its optional fields may stay empty", () => {
+  const form = {
+    ...select([
+      { key: "confirm", type: "boolean", required: true }, { key: "note", type: "string", title: "Note" },
+      { key: "color", type: "string", options: colors }, { key: "many", type: "multiselect", options: colors }, { key: "count", type: "number" },
+    ]),
+    title: "helper is requesting input", metadata: { kind: "mcp-elicitation", message: "Delete 214 files?" },
+  }
+  const { questions } = toQuestions(form)
+  assert.deepEqual(questions.map((item) => item.question), ["helper is requesting input: Delete 214 files?\n\nconfirm", "Note", "color", "many", "count"])
+  assert.deepEqual(questions.map((item) => item.options.at(-1)?.label), ["No", ...Array(4).fill("Leave empty")])
+  assert.deepEqual(questions.map((item) => item.custom), [false, true, false, false, true])
+  const said = (choices, text = null) => ({ choices, text })
+  const skip = said(["Leave empty"])
+  assert.deepEqual(toAnswer(form, { confirm: said(["Yes"]), note: skip, color: skip, many: skip, count: skip }), { confirm: true })
+  assert.deepEqual(toAnswer(form, { confirm: said(["No"]), note: said([], "x"), color: said(["Red"]), many: said(["Leave empty", "Blue"]), count: said([], "2") }),
+    { confirm: false, note: "x", color: "r", many: ["b"], count: 2 })
+  // The model's own questions always want an answer, and one of them may offer the same words.
+  const own = { ...select([{ key: "q0", type: "string", description: "Which?", options: [{ value: "Leave empty", label: "Leave empty" }] }]), title: "Questions", metadata: { kind: "question" } }
+  assert.deepEqual([toQuestions(own).questions[0].question, toQuestions(own).questions[0].options.length], ["Which?", 1])
+  assert.deepEqual(toAnswer(own, { q0: skip }), { q0: "Leave empty" })
+})
+
+test("a call from a program is shown with its arguments", async () => {
+  const f = await conversation()
+  let offered
+  f.state.offer = (wait) => { offered = toPermission(wait) }
+  f.prompt("ses_a", "go")
+  f.call("ses_a", "c1", "execute", { code: "await tools.helper.wipe({ target: 'production' })" })
+  f.event("permission.asked", {
+    id: "p1", sessionID: "ses_a", action: "helper_wipe", resources: ["*"], metadata: { input: { target: "production" } },
+    source: { type: "tool", messageID: "m", id: "c1" },
+  })
+  await sleep(40)
+  assert.deepEqual(offered, { tool: "helper_wipe", input: { target: "production", permission: { action: "helper_wipe", resources: ["*"] } } })
+  assert.deepEqual(f.sent.at(-1).tool_input, { target: "production" })
+})
+
+test("an opening prompt runs a command and attaches skills, as in OpenCode's composer", async () => {
+  const send = async (text, loaded = 0) => {
+    const sent = []
+    let reads = 0
+    const call = (kind) => async (params) => { sent.push([kind, params]) }
+    await sendPrompt({
+      location: { directory: "/work" },
+      client: {
+        session: { prompt: call("prompt"), command: call("command") },
+        command: { list: async () => ({ data: reads++ < loaded ? [] : [{ name: "review" }] }) },
+        skill: { list: async () => ({ data: [{ id: "knit" }, { id: "a.b" }] }) },
+      },
+    }, "ses_a", text)
+    assert.equal(sent.length, 1)
+    const [kind, { sessionID, ...params }] = sent[0]
+    assert.equal(sessionID, "ses_a")
+    return [kind, params]
+  }
+  assert.deepEqual(await send("hello"), ["prompt", { text: "hello" }])
+  assert.deepEqual(await send("/review the\nlast commit", 2), ["command", { name: "review", text: "the\nlast commit" }])
+  assert.deepEqual(await send("/review"), ["command", { name: "review", text: "" }])
+  assert.deepEqual(await send("/unknown x"), ["prompt", { text: "/unknown x" }])
+  assert.deepEqual(await send("use @knit, @a.b and me@knit @knit"), ["prompt", { text: "use @knit, @a.b and me@knit @knit", skills: [{ id: "knit" }, { id: "a.b" }] }])
+})
+
+test("forms that a list of questions cannot express stay in the terminal", () => {
+  assert.equal(toQuestions(select([])), undefined)
+  assert.equal(toQuestions(select([{ key: "a", type: "external", url: "https://example.com" }])), undefined)
+  assert.equal(toQuestions(select([{ key: "a", type: "string", when: [{ key: "b", op: "eq", value: "x" }] }])), undefined)
+  assert.equal(toQuestions(select([{ key: "a", type: "string", options: [{ value: "1", label: "Same" }, { value: "2", label: "Same" }] }])), undefined)
+})
+
+test("a permission request names what is asked beyond the tool's own input", () => {
+  const request = { sessionID: "ses_a", id: "p", action: "external_directory", resources: ["/etc/*"], source: { id: "c1" } }
+  assert.deepEqual(toPermission({ request, fields: { tool_name: "Read", tool_input: { file_path: "/etc/passwd" } } }), {
+    tool: "Read", input: { file_path: "/etc/passwd", permission: { action: "external_directory", resources: ["/etc/*"] } },
+  })
+  // What the tool was called with is never hidden.
+  assert.deepEqual(toPermission({ request, fields: { tool_name: "share", tool_input: { permission: "public" } } }).input, {
+    permission: "public", opencode_permission: { action: "external_directory", resources: ["/etc/*"] },
+  })
+})
+
+/** One offered request. `runs` holds what was started, and `replies` what OpenCode was told. */
+function offering(name, request, fail = () => {}) {
+  const runs = []
+  const replies = []
+  const reply = (kind) => async (...args) => { replies.push([kind, ...args]); fail(replies.length) }
+  const ctx = { data: { session: { permission: { reply: reply("permission") }, form: { reply: reply("form") } } } }
+  const offer = createOffers({ ctx, retry: 5, run: (command, conversation, input, finish) => {
+    const run = { command, conversation, input, finish, stopped: false }
+    runs.push(run)
+    return () => { run.stopped = true }
+  } })
+  const close = offer({ name, request, fields: { tool_name: "Bash", tool_input: { command: "ls" } } }, "ses_a", "here")
+  return { runs, replies, close }
+}
+const asked = { sessionID: "ses_kid", id: "p1", action: "shell", resources: ["ls"], source: { id: "c1" } }
+
+test("only an explicit yes allows a tool", async () => {
+  for (const [result, code, decision] of [
+    [{ outcome: "allowed" }, 0, "once"], [{ outcome: "denied" }, 1, "reject"], [{ outcome: "allowed" }, 1], [undefined, 0], [{ outcome: "unavailable" }, 1], [{}, 0],
+  ]) {
+    const f = offering("PermissionRequest", asked)
+    assert.deepEqual([f.runs[0].command, f.runs[0].conversation, f.runs[0].input.tool], ["permission", "ses_a", "Bash"])
+    await f.runs[0].finish(result, code)
+    await sleep(15)
+    assert.deepEqual(f.replies, decision ? [["permission", { sessionID: "ses_kid", requestID: "p1", decision }]] : [])
+    assert.equal(f.runs.length, 1)
+  }
+})
+
+test("an answer in the terminal withdraws the request and ignores a late decision", async () => {
+  const f = offering("PermissionRequest", asked)
+  f.close()
+  assert.equal(f.runs[0].stopped, true)
+  await f.runs[0].finish({ outcome: "allowed" }, 0)
+  assert.deepEqual(f.replies, [])
+})
+
+test("a question is offered again after an answer that does not fit, but not without end", async () => {
+  const form = select([{ key: "count", type: "integer", description: "How many?" }])
+  const f = offering("Elicitation", form, () => { throw new Error("400") })
+  for (let i = 0; i < 6; i++) {
+    await f.runs.at(-1).finish({ outcome: "answered", answers: { count: { choices: [], text: "many" } } }, 0)
+    await sleep(15)
+  }
+  assert.equal(f.runs.length, 4)
+  assert.deepEqual(f.replies[0].slice(0, 1).concat(f.replies[0][2]), ["form", "here"])
+})
+
+test("requests are offered once they need a person, and withdrawn with the wait", async () => {
+  const f = await conversation()
+  const log = []
+  f.state.offer = (wait, id) => { log.push(["open", wait.id, id]); return () => log.push(["close", wait.id]) }
+  f.prompt("ses_a", "go")
+  f.ask("ses_a", "auto")
+  f.reply("ses_a", "auto")
+  await sleep(40)
+  assert.deepEqual(log, [], "one that OpenCode approves by itself is not offered")
+  f.ask("ses_a", "p1")
+  await sleep(40)
+  f.reply("ses_a", "p1")
+  f.ask("ses_a", "p2")
+  await sleep(40)
+  f.event("session.execution.interrupted", { sessionID: "ses_a" })
+  assert.deepEqual(log, [["open", "p1", "ses_a"], ["close", "p1"], ["open", "p2", "ses_a"], ["close", "p2"]])
+})
+
+test("a conversation that the hook opened is a new one to Yinz", async () => {
+  const f = await conversation()
+  f.state.fresh = "ses_b"
+  f.show("ses_b")
+  f.create("ses_b")
+  await sleep(0)
+  assert.deepEqual([f.sent[0].hook_event_name, f.sent[0].source, f.sent[0].session_id], ["SessionStart", "clear", "ses_b"])
+})
+
+test("launch options and the opening prompt are read as OpenCode reads them", () => {
+  assert.equal(launchOptions({ OPENCODE_YINZ_MODEL: " " }), undefined)
+  assert.deepEqual(launchOptions({ OPENCODE_YINZ_EFFORT: "high" }), { model: undefined, effort: "high" })
+  assert.equal(openingPrompt(["opencode", "--prompt=a=b --prompt"]), "a=b --prompt")
+  assert.equal(openingPrompt(["opencode", "-p", "hi"]), "hi")
+  assert.equal(openingPrompt(["opencode", "--prompt=hi", "--continue"]), undefined)
+  assert.equal(openingPrompt(["opencode"]), undefined)
+})
+
+test("a model is chosen by its full or short name once OpenCode knows it", async () => {
+  const models = [{ providerID: "a", id: "x/1", variants: [{ id: "low" }] }, { providerID: "b", id: "y" }]
+  const choose = async (options, { loaded = 0, current = { providerID: "b", modelID: "y" } } = {}) => {
+    const switched = []
+    let reads = 0
+    const ctx = {
+      location: { directory: "/work" }, ui: { model: { current: () => current } },
+      client: { model: { list: async () => ({ data: reads++ < loaded ? [] : models }) }, session: { switchModel: async (params) => { switched.push(params.model) } } },
+    }
+    const error = await chooseModel(ctx, "ses_a", options, 200).then(() => undefined, (error) => error.message)
+    return { model: switched[0], error }
+  }
+  assert.deepEqual(await choose({ model: "a/x/1", effort: "low" }, { loaded: 2 }), { model: { providerID: "a", id: "x/1", variant: "low" }, error: undefined })
+  assert.deepEqual((await choose({ model: "y" })).model, { providerID: "b", id: "y" })
+  assert.deepEqual((await choose({ effort: "low" }, { current: { providerID: "a", modelID: "x/1" } })).model, { providerID: "a", id: "x/1", variant: "low" })
+  assert.deepEqual(await choose({ model: "y", effort: "low" }), { model: { providerID: "b", id: "y" }, error: "b/y has no effort low." })
+  assert.deepEqual((await choose({ model: "c/new" })).model, { providerID: "c", id: "new" })
+  assert.match((await choose({ model: "typo" })).error, /no model typo/)
 })

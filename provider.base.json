@@ -10,6 +10,16 @@
     "permission_descriptions": {
       "auto": "Auto-approves; explicit denials stay",
       "skip": "Auto-approves; explicit denials stay"
+    },
+    "model_env": { "OPENCODE_YINZ_MODEL": "{value}" },
+    "effort_env": {
+      "none": { "OPENCODE_YINZ_EFFORT": "{value}" },
+      "minimal": { "OPENCODE_YINZ_EFFORT": "{value}" },
+      "low": { "OPENCODE_YINZ_EFFORT": "{value}" },
+      "medium": { "OPENCODE_YINZ_EFFORT": "{value}" },
+      "high": { "OPENCODE_YINZ_EFFORT": "{value}" },
+      "xhigh": { "OPENCODE_YINZ_EFFORT": "{value}" },
+      "max": { "OPENCODE_YINZ_EFFORT": "{value}" }
     }
   },
   "restart": {
@@ -28,6 +38,11 @@
     "clear_key": "Ctrl Alt Shift F11",
     "submit_key": "Ctrl Alt Shift F12",
     "submit_delay_ms": 150,
-    "command_prefixes": ["/", "!"]
-  }
+    "command_prefixes": ["/", "!"],
+    "mid_turn": "joins",
+    "clear_key_mid_turn": true,
+    "slash_commands": true,
+    "reset_command": "/new"
+  },
+  "skills": { "base": "config", "path": "opencode/skills" }
 }

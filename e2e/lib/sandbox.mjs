@@ -7,7 +7,7 @@ import {
   appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync,
 } from "node:fs"
 import { createServer } from "node:net"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { startModel } from "./model.mjs"
@@ -58,12 +58,24 @@ function run(command, args, { env, cwd, input, timeout = 60_000 }) {
   })
 }
 
-export async function createSandbox({ mcp = false, permissions, config = {} } = {}) {
+export async function createSandbox(options) {
+  const started = []
+  try {
+    return await startSandbox(options, started)
+  } catch (error) {
+    // What already runs would keep the test process alive, and the whole test run with it.
+    for (const stop of started) stop()
+    throw error
+  }
+}
+
+async function startSandbox({ mcp = false, web = false, permissions, models, config = {} } = {}, started) {
   // Unix socket paths are limited to 108 bytes, so keep this short.
   const dir = mkdtempSync(join(tmpdir(), "yoe-"))
   const reaper = spawn(process.execPath, [fileURLToPath(new URL("reaper.mjs", import.meta.url)), dir, process.env.E2E_KEEP ?? ""], {
     detached: true, stdio: ["pipe", "ignore", "inherit"],
   })
+  started.push(() => reaper.stdin.end())
   const path = (...parts) => join(dir, ...parts)
   const home = path("home")
   const yinz = which("yinz")
@@ -89,9 +101,18 @@ export async function createSandbox({ mcp = false, permissions, config = {} } = 
     GIT_COMMITTER_NAME: "e2e", GIT_COMMITTER_EMAIL: "e2e@localhost",
   }
 
+  if (web) {
+    // The files of Yinz's web app are installed with its data, not inside the binary.
+    const files = join(process.env.XDG_DATA_HOME ?? join(homedir(), ".local/share"), "yinz/plugins/builtins/web")
+    if (!existsSync(files)) throw new Error(`The web tests need Yinz's installed files in ${files}`)
+    cpSync(files, join(home, ".local/share/yinz/plugins/builtins/web"), { recursive: true, dereference: true })
+  }
+
   const model = await startModel()
+  started.push(() => model.close())
   const port = await freePort()
   const password = "e2e-password"
+  const webPort = web && await freePort()
 
   // The manifest without its build step: the binary is built once, before the tests.
   const binary = join(REPO, "target/release/yinz-opencode")
@@ -102,7 +123,7 @@ export async function createSandbox({ mcp = false, permissions, config = {} } = 
   cpSync(join(REPO, "provider.json"), path("plugin/provider.json"))
   writeFileSync(path("plugin/plugin.kdl"), readFileSync(join(REPO, "plugin.kdl"), "utf8").replace(/^build .*\n/m, ""))
   writeFileSync(join(home, ".config/yinz/config.kdl"), `show_startup_tips false
-web { enabled false; }
+web { enabled ${web}; address "127.0.0.1"; port ${webPort || 1}; }
 plugins {
     opencode location="file:${path("plugin/plugin.kdl")}" {
         shared true
@@ -117,7 +138,7 @@ load_plugins {
     model: "mock/m1", update: "disable",
     providers: { mock: {
       name: "Mock", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: model.url, apiKey: "x" },
-      models: { m1: { name: "M1", capabilities: { tools: true, input: ["text"], output: ["text"] }, limit: { context: 10_000_000, output: 4_000 } } },
+      models: models ?? { m1: { name: "M1", capabilities: { tools: true, input: ["text"], output: ["text"] }, limit: { context: 10_000_000, output: 4_000 } } },
     } },
     permissions: permissions ?? [{ action: "shell", resource: "*", effect: "ask" }],
     ...(mcp && { mcp: { servers: { helper: { type: "local", command: [process.execPath, fileURLToPath(new URL("mcp.mjs", import.meta.url))] } } } }),
@@ -137,6 +158,7 @@ load_plugins {
   // Every report passes through this on its way to the real Yinz, one file for each pane.
   const recorder = path("bin/yinz-recorder")
   writeFileSync(recorder, `#!/bin/sh
+[ "$1" = agent ] && exec '${yinz}' "$@"
 json=$(cat)
 drop='${path("reports")}'/"$YINZ_PANE_ID.drop"
 if [ -f "$drop" ]; then
@@ -166,6 +188,7 @@ exit $code
     env, cwd: dir, stdio: ["pipe", "ignore", "ignore"],
   })
   client.on("error", () => {})
+  started.push(() => client.kill())
   await until(async () => (await json(["action", "list-panes", "--json"])).some((pane) => pane.pane_columns > 150), "the client to attach")
   await until(async () => (await cli(["plugins", "log", "opencode"])).stdout.includes("Registered the OpenCode provider"), "the plugin to register")
   if ((await server).code) throw new Error(`Could not start the OpenCode server: ${(await server).stderr}`)
@@ -197,7 +220,7 @@ exit $code
   }
 
   const box = {
-    dir, env, model, api, cli, json, project, installHook, hookFile, port, password,
+    dir, env, model, api, cli, json, project, installHook, hookFile, port, password, webPort,
     reloadedAt: 0,
     /** Make OpenCode reload the plugin, as installing a new version of the hook does. */
     reloadHook() {
@@ -272,12 +295,34 @@ function createPane(box, id, cwd, reports) {
       box.json(["agent", "prompt", id, "--file", "-", "--json", "--timeout", timeout, ...(wait ? ["--wait"] : []), ...flags], { input: text }),
     wait: (submission, timeout = "10s") =>
       box.json(["agent", "wait", id, "--submission", submission, "--timeout", timeout, "--json"]),
+    /** Wait until the agent is idle and its background work is done, as Yinz sees it. */
+    idle: (timeout = "15s") => box.json(["agent", "wait", id, "--until", "idle", "--timeout", timeout, "--json"]),
+    /** Go to the other conversation of a pane that has two. */
+    async switchConversation() {
+      await pane.enter("/sessions")
+      // OpenCode marks the current conversation with a square, and the selection with a bar.
+      const selected = async () => (await pane.screen()).split("\n").find((line) => line.includes("▪"))?.includes("┃")
+      await until(async () => await selected() !== undefined, "the list of conversations", { explain: pane.describe })
+      // OpenCode may still move the selection to the current one, but does not always do so.
+      await sleep(300)
+      await until(async () => {
+        if (await selected() === false) return true
+        await pane.keys("Down")
+        await sleep(200)
+      }, "the other conversation to be selected", { explain: pane.describe })
+      await pane.keys("Enter")
+    },
 
     // Terminal replies during startup count as input, which does not stop Yinz from prompting.
     ready: () => until(async () => {
       const status = await pane.status()
       return status.ready || status.notReady === "unconsumed_input"
     }, "the agent to be ready", { timeout: 12_000, explain: pane.describe }),
+    /** After a reset, Yinz names the run of the old conversation for a moment, and refuses prompts. */
+    renewed: () => until(async () => {
+      const { entry } = await pane.status()
+      return entry?.agent.run_id === `opencode:${entry?.agent.session_id}`
+    }, "Yinz to name the new run", { explain: pane.describe }),
     state: (wanted, options) => until(async () => {
       const status = await pane.status()
       return status.state === wanted && status
@@ -303,6 +348,13 @@ function createPane(box, id, cwd, reports) {
     /** What OpenCode's server says about the conversation that Yinz shows. */
     async truth(session) {
       session ??= (await pane.status()).session
+      return pane.look(session).catch((error) => {
+        // `/new` removes an unused conversation.
+        if (error.message.includes(": 404 ")) return { session, family: [session], active: [], state: "Gone" }
+        throw error
+      })
+    },
+    async look(session) {
       if (!session) return { state: "Idle" }
       const family = [session]
       for (const parent of family) {
@@ -312,9 +364,11 @@ function createPane(box, id, cwd, reports) {
       const permissions = (await Promise.all(family.map((id) => box.api("GET", `/session/${id}/permission`)))).flat()
       const forms = (await Promise.all(family.map((id) => box.api("GET", `/session/${id}/form`)))).flat()
       const shared = await box.api("GET", `/form?location[directory]=${encodeURIComponent(cwd)}`)
+      const jobs = await box.api("GET", `/experimental/job?sessionID=${session}&descendants=true`)
       const waits = new Set([...permissions, ...forms, ...shared.filter((form) => form.sessionID === "global")].map((request) => request.id))
       return {
         session, family, permissions, forms, shared,
+        background: family.slice(1).some((id) => active[id]) || jobs.some((job) => job.status === "running" && !job.persistent),
         active: Object.keys(active).filter((id) => family.includes(id)),
         state: waits.size ? "Waiting" : active[session] ? "Busy" : "Idle",
       }
@@ -325,8 +379,10 @@ function createPane(box, id, cwd, reports) {
       let last
       return until(async () => {
         const [status, truth] = await Promise.all([pane.status(), pane.truth(session)])
-        last = { yinz: status.state, session: status.session, opencode: truth.state, active: truth.active }
-        const same = status.state === truth.state && (!session || status.session === session)
+        const background = !!status.entry?.background
+        last = { yinz: status.state, background, session: status.session, opencode: truth.state, work: truth.background, active: truth.active }
+        // During a turn, the turn's next report brings news of background work.
+        const same = status.state === truth.state && (truth.state !== "Idle" || background === !!truth.background) && (!session || status.session === session)
         if (!same) since = undefined
         else since ??= Date.now()
         return since && Date.now() - since >= stable && { ...truth, status }

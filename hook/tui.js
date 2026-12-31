@@ -38,6 +38,15 @@ const LONG_TEXT = 256_000
 const RETRY_MS = [250, 1_000]
 /** A plugin that was reloaded is back within this time. One that was disabled is not. */
 const RELOAD_MS = 3_000
+/** How long a finished background task may take to start the turn that uses its result. */
+const RESULT_MS = 10_000
+/** How long OpenCode may take to announce the result of a background task that ended. */
+const ENDED_MS = 3_000
+const COMPOSER_POLL_MS = 100
+/** Pause before a request that was withdrawn, or an answer that did not fit, is offered again. */
+const RETRY_OFFER_MS = 3_000
+/** A draft that is gone sooner, such as a prompt that Yinz types, is not worth a report. */
+const DRAFT_MS = 400
 /** The session ID of forms that belong to a location, such as questions from MCP servers. */
 const GLOBAL = "global"
 
@@ -55,15 +64,24 @@ function toolInput(name, input) {
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [FIELDS[key] ?? key, value]))
 }
 
+/** Reports after which Yinz takes the agent to be idle. */
+const IDLE = new Set(["SessionStart", "Stop", "StopFailure", "Interrupt"])
+
 const contentText = (content) =>
   (content ?? []).filter((part) => part.type === "text").map((part) => part.text).join("\n")
 
 const record = (value) => value != null && Object.getPrototypeOf(value) === Object.prototype
+/** The arguments of a code mode program's call, such as one of an MCP tool. Only the request has them. */
+const givenInput = ({ metadata }) => record(metadata?.input) ? metadata.input : undefined
+/** What an MCP server says above its form. */
+const formMessage = ({ metadata }) => typeof metadata?.message === "string" && metadata.message ? metadata.message : undefined
 const samePlace = (a, b) => !!a && !!b && a.directory === b.directory && (a.workspaceID ?? null) === (b.workspaceID ?? null)
 const activeSessions = (value) => record(value) && Object.values(value).every((status) => status?.type === "running")
 
 /** Turns OpenCode events into Yinz hook events for the conversation on screen. */
-export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDelay = 150, opening = () => false, state }) {
+export function createTracker({
+  ctx, send, permissionDelay = APPROVAL_MS, busyDelay = 150, opening = () => false, fresh = () => false, offer, state,
+}) {
   /** Session on screen, null on the home screen, undefined before the first look. */
   let current
   /** The running execution of `current`. */
@@ -98,6 +116,20 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
   const waits = new Map()
   /** The one request OpenCode is presenting to the user. */
   let foreground
+  /** Background job ID to the session that started it, until it ended and its result is known. */
+  const jobs = new Map()
+  /** Jobs that ended and results that were taken up recently: a list read before then cannot revive them. */
+  const settled = new Set()
+  /** Inbox ID to the background task whose result waits there for the model. */
+  const results = new Map()
+  /** The task IDs that Yinz was last told about, as JSON. */
+  let reportedWork = "[]"
+  let workFailures = 0
+  /** Whether Yinz has a state for this conversation. It ignores the reports below until then. */
+  let announced = false
+  /** What the composer holds, and what of that Yinz was told. */
+  let composer
+  let reportedComposer
 
   const info = (id) => ctx.data.session.get(id)
 
@@ -137,12 +169,56 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
   /** OpenCode shows a location's forms in every conversation there and on its home screen. */
   const here = () => (current && info(current)?.location) || ctx.location || ctx.data.location.default()
 
+  /**
+   * What still runs for this conversation after its turn: subagents, background commands, and
+   * results that will start another turn. OpenCode ends the parent's turn before they finish.
+   */
+  function work() {
+    const mine = (sessionID, root) => root === current || rootOf(sessionID) === current
+    const ids = new Set()
+    if (!current) return []
+    for (const id of running.keys()) if (id !== current && mine(id)) ids.add(id)
+    for (const [id, job] of jobs) if (mine(job.sessionID, job.root)) ids.add(id)
+    for (const result of results.values()) if (mine(result.sessionID)) ids.add(result.task)
+    return [...ids].sort()
+  }
+
+  /** The field that tells Yinz about changed work, or about any on a report that makes it idle. */
+  function workReport(idle) {
+    const ids = work()
+    const json = JSON.stringify(ids)
+    if (json === reportedWork && !(idle && ids.length)) return
+    reportedWork = json
+    return ids.length ? { state: "running", task_ids: ids } : { state: "ended" }
+  }
+
+  /** Report changed work between turns. During a turn, its next report includes it. */
+  function reportWork() {
+    if (stopped || suspended || !announced || turn?.reported || JSON.stringify(work()) === reportedWork) return
+    if (turn && !foreground) {
+      // Yinz must not see the work end before the turn that uses its result.
+      clearTimeout(turn.timer)
+      emit("PreInvocation")
+    } else emit("BackgroundWork")
+  }
+
+  function reportComposer() {
+    if (stopped || suspended || !announced || !composer) return
+    const json = JSON.stringify(composer)
+    if (json === reportedComposer) return
+    reportedComposer = json
+    // Yinz takes any other field as a sign of activity.
+    send({ hook_event_name: "Composer", session_id: current, composer })
+  }
+
   function emit(name, fields = {}) {
     // Plugin pages have no composer. Keep recording the underlying conversation.
     if (suspended && name !== "SessionEnd") {
       if (name === "PreInvocation" || name === "SessionStart") return
       fields = { ...fields, archive_only: true }
     }
+    const live = !!current && !fields.archive_only && !fields.agent_id && name !== "SessionEnd"
+    if (live && turn && name !== "BackgroundWork") turn.reported = true
     const session = current ? info(current) : undefined
     const model = session?.model
     send({
@@ -152,21 +228,35 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       model: model ? `${model.providerID}/${model.id}` : undefined,
       effort: model?.variant && model.variant !== "default" ? model.variant : undefined,
       turn_id: turn?.id,
+      ...(live && { background_work: workReport(IDLE.has(name)) }),
       ...fields,
     })
+    if (live && name !== "BackgroundWork") {
+      announced = true
+      reportComposer()
+    }
   }
 
   /** Record progress without hiding that a person is still needed. */
   const progress = (name, fields) =>
     emit(name, foreground ? { ...fields, archive_only: true } : fields)
 
+  function dropWait(key, wait) {
+    clearTimeout(wait.timer)
+    wait.offer?.()
+    waits.delete(key)
+  }
+
+  /** Let a person answer in Yinz's web app too. Whoever answers first wins. */
+  function offerWait(wait) {
+    if (current && !wait.offer) wait.offer = offer?.(wait, current, here())
+  }
+
   /** Drop one execution's activity, or the entire conversation when leaving it. */
   function clearActivity(sessionID) {
     if (!sessionID) foreground = undefined
     for (const [key, wait] of waits) {
-      if (sessionID && wait.sessionID !== sessionID) continue
-      clearTimeout(wait.timer)
-      waits.delete(key)
+      if (!sessionID || wait.sessionID === sessionID) dropWait(key, wait)
     }
     for (const [key, call] of tools) {
       if (!sessionID || call.sessionID === sessionID) tools.delete(key)
@@ -200,10 +290,11 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     foreground = next
   }
 
-  function addWait({ sessionID, id }, name, fields) {
+  function addWait(request, name, fields) {
+    const { sessionID, id } = request
     const key = keyFor(sessionID, id)
     if (waits.has(key)) return waits.get(key)
-    const wait = { sessionID, id, name, fields, ready: false }
+    const wait = { sessionID, id, name, fields, request, ready: false }
     waits.set(key, wait)
     return wait
   }
@@ -214,6 +305,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     const ready = () => {
       wait.ready = true
       reportWait()
+      offerWait(wait)
     }
     // With --auto, OpenCode asks and then answers by itself. Do not call a person for that.
     if (wait.name === "PermissionRequest" && permissionDelay && !wait.required) {
@@ -252,8 +344,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     restoring?.requests.add(key)
     const wait = waits.get(key)
     if (!wait) return
-    clearTimeout(wait.timer)
-    waits.delete(key)
+    dropWait(key, wait)
     resume(rejected)
   }
 
@@ -278,7 +369,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     const call = source?.name === "execute" ? undefined : source
     const action = call?.name ?? request.action
     const resource = request.resources?.join(" ")
-    const input = call?.input
+    const input = call?.input ?? givenInput(request)
       ?? (action === "shell" ? { command: resource } : FILE_TOOLS.has(action) ? { path: resource } : { resource })
     const wait = addWait(request, "PermissionRequest", {
       tool_name: toolName(action),
@@ -301,7 +392,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       })
     }
     const field = form.fields?.[0]
-    return addWait(form, "Elicitation", { message: field?.description ?? field?.title ?? form.title })
+    return addWait(form, "Elicitation", { message: formMessage(form) ?? field?.description ?? field?.title ?? form.title })
   }
 
   function startTurn(id, attached = false) {
@@ -445,6 +536,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     // finish, a worker might still be waiting even if the parent has stopped.
     const [parent, children, shared] = await Promise.all([
       root ? Promise.all(loadSession(root)) : [], root ? loadChildren() : [], load(GLOBAL, "form", here()),
+      root && restoreWork(root),
     ])
     if (!stillCurrent(snapshot)) return
     const pending = []
@@ -464,8 +556,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     for (const [key, wait] of waits) {
       const kind = wait.name === "PermissionRequest" ? "permission" : "form"
       if (!checked[kind].has(wait.sessionID) || present.has(key) || snapshot.requests.has(key)) continue
-      clearTimeout(wait.timer)
-      waits.delete(key)
+      dropWait(key, wait)
     }
     needsWaits = failed
     const previous = foreground
@@ -474,6 +565,78 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     if (previous && !foreground) {
       if (turn) emit("PreInvocation")
       else if (!endings.length) idlePending = "resume"
+    }
+  }
+
+  /** Background work that started or ended while we were not listening. Never holds back idle. */
+  async function restoreWork(root) {
+    const list = ctx.client.experimental?.job?.list
+    if (!list) return
+    const known = new Set([...jobs.keys(), ...results.keys()])
+    try {
+      const [found, inbox] = await Promise.all([
+        list({ sessionID: root, descendants: true }), ctx.client.session.inbox.list({ sessionID: root }),
+      ])
+      const present = new Set([...found, ...inbox].map((item) => item.id))
+      // What changed during the reads is newer than they are.
+      for (const id of known) {
+        if (present.has(id)) continue
+        const owner = jobs.get(id) ?? results.get(id)
+        if (owner && (owner.root === root || rootOf(owner.sessionID) === root)) jobs.delete(id), results.delete(id)
+      }
+      for (const job of found) {
+        // Also those that events have named already: only the list says to whom they belong.
+        if (job.status === "running" ? !settled.has(job.id) : !jobs.get(job.id)?.ended) trackJob(job, root, true)
+      }
+      for (const item of inbox) if (!settled.has(item.id)) trackResult(root, item.id, item)
+      workFailures = 0
+    } catch {
+      workFailures++
+    }
+  }
+
+  function settle(id) {
+    jobs.delete(id)
+    results.delete(id)
+    noteSettled(id)
+  }
+
+  function noteSettled(id) {
+    settled.add(id)
+    if (settled.size > MAX_PROMPTS) settled.delete(settled.values().next().value)
+  }
+
+  /** `root` is known from a list. Events do not say it, so keep it. */
+  function trackJob(job, root = jobs.get(job.id)?.root, listed = false) {
+    const known = jobs.get(job.id)
+    // A command that is meant to outlive the task, such as a server, is not work to wait for.
+    if (job.status === "running" && !job.persistent) {
+      jobs.set(job.id, { sessionID: job.sessionID, root })
+      settled.delete(job.id)
+    } else if (known && !known.result && !listed && ["completed", "error"].includes(job.status)) {
+      // The result that starts the next turn can be announced after this. Yinz must not see a gap.
+      known.ended ??= Date.now()
+      noteSettled(job.id)
+    } else settle(job.id)
+  }
+
+  function trackResult(sessionID, inboxID, item) {
+    const metadata = item?.type === "synthetic" && item.payload?.metadata
+    if (!metadata?.source || results.has(inboxID)) return
+    // What a person ran with `!` also waits here, but it is no job and starts no turn.
+    if (metadata.source === "shell" && !metadata.jobID) return
+    results.set(inboxID, { sessionID, task: metadata.childID ?? metadata.shellID ?? inboxID, at: Date.now() })
+    const id = metadata.childID ?? metadata.jobID
+    const job = jobs.get(id)
+    if (job?.ended) jobs.delete(id)
+    else if (job) job.result = true
+  }
+
+  /** A job without a result, or a result that starts no turn, as in a stopped conversation, is not work. */
+  function expireResults() {
+    for (const [id, { ended }] of jobs) if (ended && Date.now() - ended > ENDED_MS) jobs.delete(id)
+    for (const [id, { sessionID, at }] of results) {
+      if (!running.has(sessionID) && Date.now() - at > RESULT_MS) results.delete(id)
     }
   }
 
@@ -505,6 +668,9 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       turn = missed = undefined
       reportEndings()
       current = id
+      reportedWork = "[]"
+      announced = false
+      reportedComposer = undefined
     }
     needsWaits = true
     idlePending = undefined
@@ -514,7 +680,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     else if (turn) {
       clearTimeout(turn.timer)
       if (!foreground) emit("PreInvocation")
-    } else idlePending = first ? "startup" : "resume"
+    } else idlePending = first ? "startup" : fresh(id) ? "clear" : "resume"
     if (foreground) reportWait(true)
   }
 
@@ -523,7 +689,7 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     if (stopped) return
     const route = ctx.ui.router.current()
     // The creation event and even server.connected can arrive before navigation.
-    if (route.type === "home" && opening()) return
+    if (opening(route)) return
     let changed = false
     if (route.type !== "home" && route.type !== "session") {
       if (!suspended) {
@@ -546,6 +712,11 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
     }
     // A stream of text deltas must not hammer a failing server with retries.
     if ((changed || poll) && !restoring && (needsActive || needsWaits)) reconcile().catch(() => {})
+    if (poll) {
+      expireResults()
+      if (workFailures && workFailures < 5 && current && !restoring) restoreWork(current).then(reportWork)
+      reportWork()
+    }
   }
 
   function handleTool(type, data, worker) {
@@ -593,8 +764,17 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       needsActive = true
       return sync()
     }
+    if (type === "experimental.job.updated") {
+      trackJob(data.info)
+      return reportWork()
+    }
     const id = data?.sessionID ?? data?.form?.sessionID
     if (!id) return
+    receive(event, type, data, id)
+    if (type.startsWith("session.execution.") || type.startsWith("session.inbox.")) reportWork()
+  }
+
+  function receive(event, type, data, id) {
     // Kept for every session: the screen can move to one after its events arrived.
     switch (type) {
       case "session.created":
@@ -603,9 +783,14 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       case "session.inbox.enqueued":
         if (data.item.type === "user") prompts.set(data.inboxID, data.item.payload.text)
         if (prompts.size > MAX_PROMPTS) prompts.delete(prompts.keys().next().value)
+        trackResult(id, data.inboxID, data.item)
         break
       case "session.inbox.cancelled":
         prompts.delete(data.inboxID)
+        settle(data.inboxID)
+        break
+      case "session.inbox.delivered":
+        settle(data.inboxID)
         break
       case "session.execution.started":
         running.set(id, event.id)
@@ -614,6 +799,8 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       case "session.execution.failed":
       case "session.execution.interrupted":
         running.delete(id)
+        // Only now can a result that waited for the end of this turn start one.
+        for (const result of results.values()) if (result.sessionID === id) result.at = Date.now()
         break
     }
 
@@ -716,9 +903,14 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
   // Carry on where the instance before a plugin reload stopped. Events were missed in between,
   // as in a lost connection, and are made up for in the same way.
   if (state) {
-    ({ current, turn, missed, idlePending, endings, suspended, haveSnapshot, attachment, foreground } = state)
+    ({
+      current, turn, missed, idlePending, endings, suspended, haveSnapshot, attachment, foreground,
+      reportedWork, announced, reportedComposer,
+    } = state)
     for (const [mine, theirs] of [[parents, state.parents], [running, state.running], [prompts, state.prompts],
-      [tools, state.tools], [waits, state.waits]]) for (const [key, value] of theirs) mine.set(key, value)
+      [tools, state.tools], [waits, state.waits], [jobs, state.jobs], [results, state.results],
+    ]) for (const [key, value] of theirs) mine.set(key, value)
+    for (const wait of waits.values()) if (wait.ready) offerWait(wait)
     needsActive = true
     needsWaits = current !== undefined
     if (turn && !foreground && !suspended) emit("PreInvocation")
@@ -727,6 +919,11 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
   return {
     handle,
     sync,
+    /** Say whether the composer holds anything, and the last marker of Yinz seen in it. */
+    compose(next) {
+      composer = next
+      reportComposer()
+    },
     stop() {
       if (stopped) return
       stopped = true
@@ -742,11 +939,12 @@ export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDe
       clearTimeout(turn?.timer)
       for (const wait of waits.values()) {
         clearTimeout(wait.timer)
-        wait.timer = undefined
+        wait.offer?.()
+        wait.timer = wait.offer = undefined
       }
       return {
         current, turn, missed, idlePending, endings, suspended, haveSnapshot, attachment, foreground,
-        parents, running, prompts, tools, waits,
+        parents, running, prompts, tools, waits, jobs, results, reportedWork, announced, reportedComposer,
       }
     },
     /** End the session after all, when no instance took over. */
@@ -813,9 +1011,147 @@ function createSender(env, before = Promise.resolve()) {
   }
 }
 
+/**
+ * Run `yinz agent question` or `yinz agent permission`, which offer a request in the web app and
+ * wait for a person. `finish` gets what they print, or nothing if they could not say.
+ */
+function ask(command, conversation, input, finish) {
+  let json
+  let child
+  let stopped = false
+  const done = (code) => {
+    if (stopped) return
+    stopped = true
+    let result
+    try { result = JSON.parse(json) } catch {}
+    finish(result, code)
+  }
+  try {
+    json = JSON.stringify(input, (_, value) => typeof value === "string" ? value.toWellFormed() : value)
+    child = spawn(existsSync(YINZ) ? YINZ : "yinz", ["agent", command, "--kind", KIND, "--conversation", conversation], {
+      stdio: ["pipe", "pipe", "ignore"],
+    })
+  } catch {
+    return () => {}
+  }
+  child.stdin.on("error", () => {})
+  child.stdin.end(json)
+  json = ""
+  // A character can be split between two reads.
+  child.stdout.setEncoding("utf8")
+  child.stdout.on("data", (data) => { json += data })
+  child.on("error", () => done())
+  child.on("close", done)
+  return () => {
+    stopped = true
+    child.kill()
+  }
+}
+
+/** A choice for fields that may stay empty: Yinz wants an answer to each question. */
+const SKIP = "Leave empty"
+
+/** A form as the questions of `yinz agent question`, or nothing if that cannot express it. */
+export function toQuestions(form) {
+  const questions = []
+  // The model's own questions say everything. The fields of other forms, such as those of MCP
+  // servers, can be mere names, and what is asked is above them.
+  const own = form.metadata?.kind === "question"
+  let about = own ? "" : [form.title, formMessage(form)].filter(Boolean).join(": ")
+  for (const field of form.fields ?? []) {
+    const choices = field.type === "boolean" ? [{ label: "Yes" }, { label: "No" }]
+      : (field.options ?? []).map(({ label, description }) => ({ label, ...(description && { description }) }))
+    const custom = field.type !== "boolean" && (!choices.length || field.custom === true)
+    if (!own && !field.required) choices.push({ label: SKIP })
+    // Yinz answers with labels, and knows no fields that depend on others or open a page.
+    if (field.when?.length || !["string", "number", "integer", "boolean", "multiselect"].includes(field.type)
+      || new Set(choices.map((choice) => choice.label)).size < choices.length) return
+    const question = field.description || field.title || field.key
+    questions.push({
+      id: field.key,
+      header: field.title ?? "",
+      question: about ? `${about}\n\n${question}` : question,
+      options: choices,
+      multiple: field.type === "multiselect",
+      custom,
+    })
+    about = ""
+  }
+  return questions.length ? { questions } : undefined
+}
+
+/** The answers of `yinz agent question` as OpenCode's form expects them. */
+export function toAnswer(form, answers) {
+  return Object.fromEntries(form.fields.flatMap(({ key, type, options }) => {
+    const { choices, text } = answers[key]
+    const chosen = choices.filter((label) => label !== SKIP || options?.some((option) => option.label === SKIP))
+    if (!chosen.length && text == null) return []
+    const values = chosen.map((label) => options?.find((option) => option.label === label)?.value ?? label)
+    if (type === "multiselect") return [[key, text == null ? values : [...values, text]]]
+    if (type === "boolean") return [[key, chosen[0] === "Yes"]]
+    if (type === "number" || type === "integer") return [[key, text?.trim() ? Number(text) : NaN]]
+    return [[key, text ?? values[0]]]
+  }))
+}
+
+/** What a person has to know to decide about a permission request. */
+export function toPermission({ request, fields }) {
+  const input = fields.tool_input
+  const { action, resources, source } = request
+  // A tool can ask for more than its own use, such as access to a folder outside the project.
+  const asked = { action, resources }
+  if (!input || !(source || givenInput(request))) return { tool: fields.tool_name, input: asked }
+  // Never hide an input of the tool that has the same name.
+  const name = Object.hasOwn(input, "permission") ? "opencode_permission" : "permission"
+  return { tool: fields.tool_name, input: { ...input, [name]: asked } }
+}
+
+/** Offers OpenCode's requests in Yinz's web app. Returns the tracker's `offer`. */
+export function createOffers({ ctx, run = ask, retry = RETRY_OFFER_MS }) {
+  return (wait, conversation, place) => {
+    const { request } = wait
+    const { sessionID, id } = request
+    const session = ctx.data.session
+    const permission = wait.name === "PermissionRequest"
+    const input = permission ? toPermission(wait) : toQuestions(request)
+    if (!input) return
+    let attempts = 0
+    let closed = false
+    let stop
+    let timer
+    const again = () => { if (!closed && ++attempts < 4) timer = setTimeout(open, retry) }
+    async function finish(result, code) {
+      if (closed) return
+      try {
+        if (permission && result?.outcome === "allowed" && code === 0) {
+          return await session.permission.reply({ sessionID, requestID: id, decision: "once" })
+        }
+        if (permission && result?.outcome === "denied") {
+          return await session.permission.reply({ sessionID, requestID: id, decision: "reject" })
+        }
+        if (!permission && result?.outcome === "answered" && code === 0) {
+          return await session.form.reply({ sessionID, formID: id, answer: toAnswer(request, result.answers) }, place)
+        }
+        // Without an answer, this Yinz cannot offer it, or lost the connection to who could answer.
+        if (result?.outcome === "withdrawn") again()
+      } catch {
+        // OpenCode did not take the answer, such as a word where it wants a number.
+        again()
+      }
+    }
+    const open = () => { stop = run(permission ? "permission" : "question", conversation, input, finish) }
+    open()
+    return () => {
+      closed = true
+      clearTimeout(timer)
+      stop?.()
+    }
+  }
+}
+
 /** Where a plugin reload leaves the tracker's state for the instance after it. */
 const HANDOFF = Symbol.for("yinz-opencode.handoff")
-const HANDOFF_VERSION = 1
+const HANDOFF_VERSION = 2
 
 /** Leave the state behind, and end the session if nobody takes it: the plugin was disabled. */
 function leaveHandoff(tracker, sender) {
@@ -839,6 +1175,7 @@ function takeHandoff() {
 
 /** Where a plugin reload leaves the unused conversation on screen for the instance after it. */
 const UNUSED = Symbol.for("yinz-opencode.unused-conversation")
+const LAUNCHED = Symbol.for("yinz-opencode.launched")
 const FRESH_START_BLOCKERS = new Set(["--prompt", "-p", "--session", "-s", "--continue", "-c"])
 
 /** Whether to open a conversation at launch, before the first prompt. */
@@ -848,6 +1185,20 @@ export function opensConversation(env, argv, route) {
     && route.type === "home"
     && !argv.some((arg) => FRESH_START_BLOCKERS.has(arg.split("=")[0]))
 }
+
+function placeOf(ctx) {
+  const { directory, workspaceID } = ctx.location ?? ctx.data.location.default() ?? {}
+  return directory ? { directory, ...(workspaceID && { workspaceID }) } : undefined
+}
+
+function focusedPrompt(ctx) {
+  const focused = ctx.renderer?.currentFocusedRenderable
+  return focused?.traits?.role === "prompt" ? focused : undefined
+}
+
+/** Entries that only say what was chosen, as with the model of the launch. Nobody wrote them. */
+const CHOICES = new Set(["model-switched", "agent-switched"])
+const MAX_CHOICES = 20
 
 /** A reconnect refreshes the TUI without replaying work done by another client. */
 async function conversationEmpty(client, sessionID) {
@@ -866,12 +1217,16 @@ async function conversationEmpty(client, sessionID) {
 
   // Read history last in case an inbox item was delivered during the checks above.
   // No archive filter: removing the parent would delete archived children too.
-  const pages = await read(
-    () => client.message.list({ sessionID, limit: 1 }),
+  const [messages, children] = await read(
+    () => client.message.list({ sessionID, limit: MAX_CHOICES }),
     () => client.session.list({ parentID: sessionID, limit: 1 }),
   )
-  return pages.every((page) => empty(page?.data) && !page.error
-    && (page.cursor === undefined || (record(page.cursor) && !page.cursor.next && !page.cursor.previous)))
+  const none = (page) => empty(page?.data) && !page.error
+    && (page.cursor === undefined || (record(page.cursor) && !page.cursor.next && !page.cursor.previous))
+  // A page with entries always has cursors. One that is not full is the whole history.
+  const choices = Array.isArray(messages?.data) && !messages.error && messages.data.length > 0
+    && messages.data.length < MAX_CHOICES && messages.data.every((message) => CHOICES.has(message?.type))
+  return none(children) && (choices || none(messages))
 }
 
 /**
@@ -879,10 +1234,10 @@ async function conversationEmpty(client, sessionID) {
  * one. Open an empty conversation in panes that Yinz launched as agents, or take over the one that
  * a plugin reload left. Returns a function that removes it again if nobody used it.
  */
-export async function openConversation(ctx, stopped = () => false, unused) {
-  const { directory, workspaceID } = ctx.location ?? ctx.data.location.default() ?? {}
+export async function openConversation(ctx, stopped = () => false, unused, settings) {
+  const location = placeOf(ctx)
   const session = unused ? { id: unused } : await ctx.client.session.create(
-    directory ? { location: { directory, ...(workspaceID && { workspaceID }) } } : undefined,
+    location || settings ? { ...(location && { location }), ...settings } : undefined,
   )
   if (typeof session?.id !== "string" || !session.id) return
   let used = false
@@ -894,7 +1249,8 @@ export async function openConversation(ctx, stopped = () => false, unused) {
       if (event.data.sessionID === session.id) used = true
     })
     try {
-      if (ctx.ui.router.current().type === "home") {
+      // Text that someone began to type on the home screen would be lost.
+      if (ctx.ui.router.current().type === "home" && !(settings && focusedPrompt(ctx)?.plainText)) {
         ctx.ui.router.navigate({ type: "session", sessionID: session.id })
       }
     } catch {
@@ -902,7 +1258,7 @@ export async function openConversation(ctx, stopped = () => false, unused) {
     }
   }
   let cleanup
-  return (timeout) => cleanup ??= discard(timeout)
+  return Object.assign((timeout) => cleanup ??= discard(timeout), { sessionID: session.id })
 
   /** Whether OpenCode carries on with this conversation: a plugin reload, not an exit. */
   function staysOnScreen() {
@@ -932,9 +1288,125 @@ export async function openConversation(ctx, stopped = () => false, unused) {
   }
 }
 
+/** The model and effort that Yinz was asked to launch with. OpenCode has no flags for them. */
+export function launchOptions(env) {
+  const model = env.OPENCODE_YINZ_MODEL?.trim()
+  const effort = env.OPENCODE_YINZ_EFFORT?.trim()
+  return model || effort ? { model, effort } : undefined
+}
+
+/** The text of `--prompt`, if OpenCode starts a new conversation with it. */
+export function openingPrompt(argv) {
+  let prompt
+  for (const [i, arg] of argv.entries()) {
+    const [name, ...value] = arg.split("=")
+    if (["--session", "-s", "--continue", "-c"].includes(name)) return
+    if (name === "--prompt" || name === "-p") prompt = value.length ? value.join("=") : argv[i + 1]
+  }
+  return prompt || undefined
+}
+
+/** Switch a conversation to the wanted model and effort. The error says what is not available. */
+export async function chooseModel(ctx, sessionID, { model: wanted, effort }, wait = 5_000) {
+  const location = placeOf(ctx)
+  const start = Date.now()
+  let list
+  let known
+  let model
+  // Right after the launch, OpenCode still loads its models, and has not selected one.
+  for (;; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    list = (await ctx.client.model.list(location && { location }))?.data ?? []
+    const now = ctx.ui.model.current()
+    const name = wanted ?? (now && `${now.providerID}/${now.modelID}`)
+    known = name && (list.find((item) => `${item.providerID}/${item.id}` === name) ?? list.find((item) => item.id === name))
+    if (known || Date.now() - start > (now && list.length ? wait / 5 : wait)) break
+  }
+  const slash = wanted?.indexOf("/")
+  if (known) model = { providerID: known.providerID, id: known.id }
+  // OpenCode itself reports a model that it does not have when it is used.
+  else if (slash > 0) model = { providerID: wanted.slice(0, slash), id: wanted.slice(slash + 1) }
+  else throw new Error(wanted ? `There is no model ${wanted}. Name it as provider/model.` : "No model is selected.")
+  const missing = effort && known && !known.variants?.some((variant) => variant.id === effort)
+  if (effort && !missing) model.variant = effort
+  if (wanted || model.variant) await ctx.client.session.switchModel({ sessionID, model })
+  if (missing) throw new Error(`${model.providerID}/${model.id} has no effort ${effort}.`)
+}
+
+/** Send a prompt as OpenCode's composer does, which runs commands and attaches skills. */
+export async function sendPrompt(ctx, sessionID, text, wait = 2_000) {
+  const { session, command, skill } = ctx.client
+  const location = placeOf(ctx)
+  const list = async (api) => {
+    try {
+      return (await api.list(location && { location }))?.data ?? []
+    } catch {
+      return []
+    }
+  }
+  let commands = []
+  let skills = []
+  if (/^\/|(^|\s)@/.test(text)) {
+    // OpenCode always has some commands, but not yet right after the launch.
+    for (const start = Date.now(); ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      [commands, skills] = await Promise.all([list(command), list(skill)])
+      if (commands.length || Date.now() - start > wait) break
+    }
+  }
+  const ids = new Set(skills.map(({ id }) => id))
+  const mentions = [...text.matchAll(/(?<=^|\s)@(\S+)/g)]
+    .map(([, name]) => ids.has(name) ? name : name.replace(/[.,;:!?)\]}'"]+$/, ""))
+  const attached = [...new Set(mentions)].filter((id) => ids.has(id)).map((id) => ({ id }))
+  const prompt = { sessionID, text, ...(attached.length && { skills: attached }) }
+  const [, name, input] = /^\/(\S+)\s?([^]*)$/.exec(text) ?? []
+  if (commands.some((command) => command.name === name)) await session.command({ ...prompt, name, text: input })
+  else await session.prompt(prompt)
+}
+
 const ESCAPE = {
   name: "escape", sequence: "\x1b", raw: "\x1b", eventType: "press", source: "raw",
   ctrl: false, meta: false, shift: false, option: false, number: false,
+}
+
+/** Yinz pastes such a marker before it clears a draft, to see that it reached the composer. */
+const MARKER = /yz[0-9a-f]{8}/g
+
+/** Returns a function to call often. It reports whether the composer holds anything, never what. */
+export function watchComposer(ctx, report, delay = DRAFT_MS) {
+  let composer
+  let seen = new Set()
+  let marker
+  let last
+  let since
+  return () => {
+    composer = focusedPrompt(ctx) ?? composer
+    if (!composer || composer.isDestroyed) return
+    const text = composer.plainText ?? ""
+    const found = new Set(text.match(MARKER))
+    const added = [...found].filter((item) => !seen.has(item)).at(-1)
+    seen = found
+    marker = added ?? marker
+    const state = text || composer.traits.status === "SHELL" ? "not_empty" : "empty"
+    if (state === last && !added) {
+      since = undefined
+      return
+    }
+    // Yinz's own prompts pass through the composer too, and are gone at once.
+    if (state === "not_empty" && !added && last) {
+      since ??= Date.now()
+      if (Date.now() - since < delay) return
+    }
+    since = undefined
+    last = state
+    report({ state, ...(marker && { marker }) })
+  }
+}
+
+/** The terminal's own command, such as `/new`, that a composer with this text would run. */
+function terminalCommand(ctx, text) {
+  const name = /^\/(\S+)$/.exec(text?.trim() ?? "")?.[1]
+  // OpenCode finds those that take arguments by itself.
+  return name && ctx.keymap.commands?.().find(({ slash }) =>
+    slash && !slash.arguments && (slash.name === name || slash.aliases?.includes(name)))
 }
 
 /**
@@ -967,6 +1439,13 @@ export function bindKeys(ctx) {
     }
     // OpenCode does not submit while suggestions are open.
     ctx.keymap.dispatch("prompt.autocomplete.hide")
+    // It would then send one of its own commands to the model as text.
+    const command = footer?.mode !== "shell" && terminalCommand(ctx, text)
+    if (command) {
+      clear()
+      ctx.keymap.dispatch(command.id)
+      return
+    }
     ctx.keymap.dispatch("prompt.submit")
   }
   ctx.keymap.layer(() => ({
@@ -1001,6 +1480,15 @@ export function bindKeys(ctx) {
   }))
 }
 
+/**
+ * Closing a pane sends this signal twice, and OpenCode quits at once on the second. It is already on
+ * its way out, so give it the time to finish.
+ */
+function ignoreHangups() {
+  const deadline = Date.now() + EXIT_TIMEOUT_MS
+  process.removeAllListeners("SIGHUP").on("SIGHUP", () => { if (Date.now() > deadline) process.exit(1) })
+}
+
 export default {
   id: "yinz.tui",
   setup(ctx) {
@@ -1017,47 +1505,152 @@ export default {
     const route = ctx.ui.router.current()
     const unused = route.type === "session" && route.sessionID === globalThis[UNUSED] ? route.sessionID : undefined
     delete globalThis[UNUSED]
-    let creating = opensConversation(env, process.argv, route)
+    const eager = env.YINZ_AGENT_PANE === "1" && env.YINZ_OPENCODE_EAGER_SESSION !== "0"
+    // Loading the plugin again must not undo a model that was chosen since the launch.
+    const options = globalThis[LAUNCHED] ? undefined : launchOptions(env)
+    const prompt = options && route.type === "home" ? openingPrompt(process.argv) : undefined
+    /** Conversations opened here, and what removes those that stay unused. */
+    const opened = new Map()
+    let shown = route.type === "session" ? route.sessionID : undefined
+    /** The home screen stays when opening a conversation there failed, until it is left. */
+    let stay = false
+    /** Opening one failed, so the connection is probably down. */
+    let offline = false
+    let creating = prompt !== undefined || opensConversation(env, process.argv, route)
+    /** Yinz sends prompts as soon as it knows the conversation, so choose the model before that. */
+    let choosing = !!options && (creating || !!shown)
+    const atHome = (route = ctx.ui.router.current()) => eager && !!shown && !stay && route.type === "home"
     const tracker = createTracker({
-      ctx, send: sender.send, opening: () => creating, state: handoff?.state,
+      ctx, send: sender.send, state: handoff?.state,
+      opening: (route) => choosing || (creating && route.type === "home") || atHome(route),
+      fresh: (id) => opened.has(id), offer: createOffers({ ctx }),
       permissionDelay: process.argv.includes("--auto") ? AUTO_APPROVAL_MS : APPROVAL_MS,
     })
-    const unlisten = ctx.data.listen(({ details }) => quietly(() => tracker.handle(details)))
+    const unlisten = ctx.data.listen(({ details }) => {
+      if (details?.type === "server.connected" && offline) quietly(goBack)
+      quietly(() => tracker.handle(details))
+    })
+    const compose = watchComposer(ctx, tracker.compose)
 
     let poll
+    let composing
+    let leaving
     let stopped = false
-    const opening = creating || unused
-      ? openConversation(ctx, () => stopped, unused).catch(() => {})
-      : Promise.resolve()
+    const warn = (title) => (error) => quietly(() =>
+      ctx.ui.toast.show({ variant: "warning", title, message: error?.message ?? String(error) }))
+    const choose = (sessionID) => chooseModel(ctx, sessionID, options).catch(warn("Model or effort not set"))
+
+    /** Open a conversation in place of the home screen, and drop the unused one before it. */
+    async function open(unused, settings) {
+      const before = [...opened.values()]
+      const discard = await openConversation(ctx, () => stopped, unused, settings)
+      if (!discard) return
+      opened.set(discard.sessionID, discard)
+      for (const old of before) old().catch(() => {})
+      return discard.sessionID
+    }
+
+    /** With a model to choose first, OpenCode must not send the opening prompt by itself. */
+    async function openWithPrompt() {
+      const location = placeOf(ctx)
+      const { id, request } = ctx.data.session.create({ ...(location && { location }) })
+      ctx.ui.router.navigate({ type: "session", sessionID: id })
+      await request
+      await choose(id)
+      choosing = false
+      await sendPrompt(ctx, id, prompt)
+    }
+
+    async function launch() {
+      if (prompt !== undefined) return openWithPrompt().catch(warn("Opening prompt not sent"))
+      if (creating || unused) {
+        const id = await open(unused)
+        if (id && options && !stopped) await choose(id)
+      } else if (options && shown) await choose(shown)
+    }
+
+    /** After `/new`, OpenCode shows its home screen, where Yinz has no conversation to prompt. */
+    async function leaveHome() {
+      creating = true
+      try {
+        const model = ctx.ui.model.current()
+        const before = ctx.data.session.get(shown)?.model
+        // OpenCode itself keeps the selected agent, which the conversation before may not have used
+        // yet, and the model, but not its effort.
+        const variant = model?.variant
+          ?? (before?.providerID === model?.providerID && before?.id === model?.modelID ? before?.variant : undefined)
+        await open(undefined, {
+          ...(model && { model: { providerID: model.providerID, id: model.modelID, ...(variant && { variant }) } }),
+        })
+      } catch {
+        offline = true
+      } finally {
+        creating = false
+        stay = ctx.ui.router.current().type === "home"
+      }
+    }
+
+    /**
+     * OpenCode leaves a conversation that it fails to load again, as when a connection drops twice.
+     * The conversation goes on, and may wait for a person.
+     */
+    function goBack() {
+      offline = false
+      if (stay && !stopped && ctx.ui.router.current().type === "home" && !focusedPrompt(ctx)?.plainText) {
+        // OpenCode can leave again before the next look.
+        stay = false
+        ctx.ui.router.navigate({ type: "session", sessionID: shown })
+      }
+    }
+
+    function look() {
+      const route = ctx.ui.router.current()
+      if (route.type === "session") {
+        // `--continue` finds its conversation only after the launch.
+        if (!shown && options && !opened.size && prompt === undefined) choose(route.sessionID)
+        shown = route.sessionID
+        stay = false
+      } else if (!creating && atHome()) leaving = leaveHome().then(() => quietly(tracker.sync))
+      compose()
+    }
+
+    const opening = launch().catch(() => {})
     // Looking before the conversation is open would report the home screen first.
     opening.then(() => {
-      creating = false
+      creating = choosing = false
+      // The instance after a reload in the middle of the launch has to choose the model.
       if (stopped) return
+      globalThis[LAUNCHED] = true
       quietly(tracker.sync)
       poll = setInterval(() => quietly(tracker.sync), ROUTE_POLL_MS)
       poll.unref?.()
+      composing = setInterval(() => quietly(look), COMPOSER_POLL_MS)
+      composing.unref?.()
     })
+
+    // The second can come before OpenCode stops this plugin. Its own listeners have had the first.
+    process.on("SIGHUP", ignoreHangups)
 
     let closing
     return () => closing ??= shutdown()
 
     async function shutdown() {
       stopped = true
+      process.off("SIGHUP", ignoreHangups)
       clearInterval(poll)
+      clearInterval(composing)
       quietly(unlisten)
       if (ctx.renderer && !ctx.renderer.isDestroyed) quietly(() => leaveHandoff(tracker, sender))
       else {
         sender.close()
-        // Closing a pane sends this signal twice, and OpenCode quits at once on the second. It is
-        // already on its way out, so give it the time to finish.
-        const deadline = Date.now() + EXIT_TIMEOUT_MS
-        process.removeAllListeners("SIGHUP").on("SIGHUP", () => { if (Date.now() > deadline) process.exit(1) })
+        ignoreHangups()
         quietly(tracker.stop)
       }
       let timer
       const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(false), EXIT_TIMEOUT_MS) })
       // Share one deadline, and handle both results even if the timer wins the race.
-      const cleanup = opening.then((discard) => discard?.(timeout))
+      const cleanup = Promise.all([opening, leaving])
+        .then(() => Promise.all([...opened.values()].map((discard) => discard(timeout))))
       const finished = Promise.allSettled([sender.drained(), cleanup])
       await Promise.race([finished, timeout])
       clearTimeout(timer)

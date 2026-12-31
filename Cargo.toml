@@ -6,12 +6,12 @@ description = "OpenCode v2 agent provider for Yinz"
 publish = false
 
 [dependencies]
-# v0.1.7. Both `rev`s move together.
-yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "a1e806621795621f3eb16fb888c0098000d95823" }
+# v0.1.8-alpha.1. Both `rev`s move together.
+yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "4cc5fa4ce98a512790a741e2164a2455f5a82f62" }
 serde_json = "1"
 
 [dev-dependencies]
-yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "a1e806621795621f3eb16fb888c0098000d95823", features = ["test-support"] }
+yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "4cc5fa4ce98a512790a741e2164a2455f5a82f62", features = ["test-support"] }
 
 [profile.release]
 strip = true

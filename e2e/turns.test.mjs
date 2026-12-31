@@ -89,9 +89,7 @@ suite("turns", { permissions: [{ action: "*", resource: "*", effect: "allow" }] 
     const first = (await pane.status()).session
     await slash(pane, "/new")
     await pane.state("Idle")
-    await slash(pane, "/sessions")
-    await sleep(500)
-    await pane.keys("Enter")
+    await pane.switchConversation()
     await until(async () => (await pane.status()).session === first, "the first conversation", { explain: pane.describe })
     assert.equal((await pane.agrees(first)).state, "Busy")
     g.open()

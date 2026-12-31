@@ -524,8 +524,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-agent-types"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "base64",
  "serde",
@@ -540,8 +540,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-core"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "colorsys",
  "regex",
@@ -554,8 +554,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-layout-types"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "form_urlencoded",
  "percent-encoding",
@@ -575,8 +575,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-protocol"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "anyhow",
  "base64",
@@ -589,8 +589,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-sdk"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "yinz-plugin-protocol",
  "yinz-types",
@@ -598,8 +598,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-types"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "base64",
  "serde",
@@ -615,8 +615,8 @@ dependencies = [
 
 [[package]]
 name = "yinz-types"
-version = "0.1.7"
-source = "git+https://github.com/zacharyhamm/yinz?rev=a1e806621795621f3eb16fb888c0098000d95823#a1e806621795621f3eb16fb888c0098000d95823"
+version = "0.1.8-alpha.1"
+source = "git+https://github.com/zacharyhamm/yinz?rev=4cc5fa4ce98a512790a741e2164a2455f5a82f62#4cc5fa4ce98a512790a741e2164a2455f5a82f62"
 dependencies = [
  "base64",
  "serde",
