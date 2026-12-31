@@ -25,8 +25,8 @@
     "max_positionals": 1
   },
   "input": {
-    "clear_key": "F20",
-    "submit_key": "Enter",
+    "clear_key": "Ctrl Alt Shift F11",
+    "submit_key": "Ctrl Alt Shift F12",
     "submit_delay_ms": 150,
     "command_prefixes": ["/", "!"]
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -8,7 +8,7 @@ const source = readFileSync(new URL("tui.js", import.meta.url), "utf8")
   .replace("__YINZ_BIN__", '"yinz"')
   .replace("__TOKEN_ENV__", '"YINZ_REMOTE_PANE_TOKEN"')
 const load = (text) => import("data:text/javascript," + encodeURIComponent(text))
-const { bindClearKey, createTracker, openConversation, opensConversation, default: plugin } = await load(source)
+const { bindKeys, createTracker, openConversation, opensConversation, serialize, default: plugin } = await load(source)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const permission = (sessionID, id) => ({ sessionID, id, action: "shell", resources: [id] })
@@ -43,7 +43,7 @@ function fixture(route = { type: "home" }) {
   let serial = 0
   const event = (type, data, location) => tracker.handle({ id: `evt_${++serial}`, type, data, location })
   const f = {
-    tracker, sent, state, sessions, statuses, permissions, forms, event, session: ctx.data.session, client: ctx.client,
+    ctx, tracker, sent, state, sessions, statuses, permissions, forms, event, session: ctx.data.session, client: ctx.client,
     show(id) { state.route = { type: "session", sessionID: id } },
     create(id, parentID) {
       sessions.set(id, { id, parentID, location: { directory: "/work" }, model: { providerID: "mock", id: "m1", variant: "high" } })
@@ -158,6 +158,7 @@ test("a new turn or a switch away and back discards accumulated text", async () 
   f.tracker.sync()
   f.text("ses_a", "m", 1, "after returning")
   f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  await sleep(0)
   assert.equal(f.sent.at(-1).last_assistant_message, "after returning")
 })
 
@@ -398,16 +399,15 @@ test("a worker approval stays visible, then replacements follow parent, family a
   f.reply("ses_second", "visible")
   assert.equal(f.sent.at(-1).tool_input.command, "parent")
   f.event("session.execution.succeeded", { sessionID: "ses_a" })
-  assert.deepEqual(f.names(), ["PermissionRequest", "PermissionRequest", "Stop", "PermissionRequest"])
-  assert.equal(f.sent[2].archive_only, true)
-  assert.equal(f.sent[3].turn_id, undefined)
-  assert.equal(f.sent[3].tool_input.command, "a")
+  assert.deepEqual(f.names(), ["PermissionRequest", "PermissionRequest", "PermissionRequest"])
+  assert.equal(f.sent[2].turn_id, undefined)
+  assert.equal(f.sent[2].tool_input.command, "a")
   f.reply("ses_first", "a")
   assert.equal(f.sent.at(-1).tool_input.command, "b")
   f.event("session.execution.succeeded", { sessionID: "ses_first" })
   assert.equal(f.sent.at(-1).tool_input.command, "last")
   f.reply("ses_second", "last")
-  assert.equal(f.sent.at(-1).hook_event_name, "SessionStart")
+  assert.equal(f.sent.at(-1).hook_event_name, "Stop")
 })
 
 test("eligible permissions take precedence over the first pending form", async () => {
@@ -516,17 +516,15 @@ test("a parent's stop preserves a delayed worker approval and its tool through c
   f.event("session.text.ended", { sessionID: "ses_a", text: "done" })
   f.take()
   f.event("session.execution.succeeded", { sessionID: "ses_a" })
-  const [stop] = f.sent
-  assert.deepEqual([stop.hook_event_name, stop.turn_id, stop.last_assistant_message, stop.archive_only],
-    ["Stop", turn, "done", true])
+  assert.deepEqual(f.sent, [], "idle would invite a prompt while the request may appear")
   await sleep(40)
   f.event("permission.replied", { sessionID: "ses_kid", requestID: "p", reply: "once" })
   f.event("session.tool.success", { sessionID: "ses_a", id: "c1" })
   f.event("session.tool.success", { sessionID: "ses_kid", id: "c1", content: [{ type: "text", text: "ok" }] })
-  assert.deepEqual(f.names(), ["Stop", "PermissionRequest", "SessionStart", "PostToolUse"])
-  const [, wait, idle, tool] = f.sent
+  assert.deepEqual(f.names(), ["PermissionRequest", "Stop", "PostToolUse"])
+  const [wait, stop, tool] = f.sent
   assert.deepEqual([wait.session_id, wait.turn_id, wait.tool_input], ["ses_a", undefined, { command: "ls", cwd: "/tmp" }])
-  assert.equal(idle.source, "resume")
+  assert.deepEqual([stop.turn_id, stop.last_assistant_message, stop.archive_only], [turn, "done", undefined])
   assert.deepEqual([tool.agent_id, tool.archive_only, tool.tool_name, tool.tool_response], ["ses_kid", true, "Bash", "ok"])
 })
 
@@ -544,12 +542,12 @@ test("parent failure and interruption keep visible worker requests and clear onl
     f.take()
     f.event("form.created", { form: { id: "f2", sessionID: "ses_a", title: "Parent" } })
     f.event(`session.execution.${ending}`, { sessionID: "ses_a", error: { message: "failed" } })
-    assert.deepEqual(f.names(), [report])
-    assert.equal(f.sent[0].archive_only, true)
+    assert.deepEqual(f.names(), [])
     f.event("session.execution.interrupted", { sessionID: "ses_kid" })
     assert.equal(f.sent.at(-1).message, "Sibling")
     f.event("form.cancelled", { sessionID: "ses_sibling", id: "f1" })
-    assert.deepEqual(f.names(), [report, "Elicitation", "SessionStart"])
+    assert.deepEqual(f.names(), ["Elicitation", report])
+    assert.equal(f.sent[1].archive_only, undefined)
   }
 })
 
@@ -561,9 +559,10 @@ test("an automatic reply after a parent stop restores idle unless a new turn has
   f.event("permission.asked", { id: "p1", sessionID: "ses_kid", action: "shell" })
   f.event("session.execution.succeeded", { sessionID: "ses_a" })
   f.event("permission.replied", { sessionID: "ses_kid", requestID: "p1", reply: "once" })
-  assert.deepEqual(f.names(), ["Stop", "SessionStart"])
-  assert.equal(f.sent[0].archive_only, true)
+  assert.deepEqual(f.names(), ["Stop"])
+  assert.equal(f.sent[0].archive_only, undefined)
   f.prompt("ses_a", "two")
+  const two = f.sent.at(-1).turn_id
   f.event("permission.asked", { id: "p2", sessionID: "ses_kid", action: "shell" })
   f.event("session.execution.succeeded", { sessionID: "ses_a" })
   f.prompt("ses_a", "three")
@@ -571,6 +570,9 @@ test("an automatic reply after a parent stop restores idle unless a new turn has
   f.event("permission.replied", { sessionID: "ses_kid", requestID: "p2", reply: "once" })
   await sleep(40)
   assert.deepEqual(f.sent, [])
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  assert.deepEqual(f.names(), ["Stop", "Stop"])
+  assert.equal(f.sent[0].turn_id, two, "the held ending comes first")
 })
 
 test("opening a subagent's session stays in the conversation", async () => {
@@ -730,9 +732,8 @@ test("a restored worker request defers idle while the parent's permission list i
   f.reply("ses_kid", "worker")
   parent.resolve()
   await sleep(40)
-  assert.deepEqual(f.names(), ["Stop", "SessionStart"])
-  assert.equal(f.sent[0].archive_only, true)
-  assert.equal(f.sent[1].source, "resume")
+  assert.deepEqual(f.names(), ["Stop"])
+  assert.equal(f.sent[0].archive_only, undefined)
 })
 
 test("one failed sync does not suppress other pending requests on initial attachment", async () => {
@@ -989,7 +990,7 @@ test("live execution changes and new requests win over late reconnect snapshots"
   f.event("session.execution.interrupted", { sessionID: "ses_a" })
   older.resolve({ ses_a: { type: "running" } })
   await sleep(40)
-  assert.deepEqual(f.names().slice(4), ["Interrupt", "SessionStart"])
+  assert.deepEqual(f.names().slice(4), ["Interrupt"])
 })
 
 test("switching, shutdown or a newer reconnect invalidates the outstanding active read", async () => {
@@ -1181,12 +1182,159 @@ test("stopping ends the session", async () => {
   assert.deepEqual(f.names(), ["SessionEnd"])
 })
 
+test("a held ending is reported before the pane shows another conversation or closes", async () => {
+  for (const leave of ["switch", "stop"]) {
+    const f = await conversation()
+    f.create("ses_b")
+    f.create("ses_kid", "ses_a")
+    f.prompt("ses_a", "go")
+    f.ask("ses_kid", "p")
+    f.event("session.execution.succeeded", { sessionID: "ses_a" })
+    f.take()
+    if (leave === "stop") f.tracker.stop()
+    else {
+      f.show("ses_b")
+      f.tracker.sync()
+      await sleep(0)
+    }
+    assert.deepEqual(f.names(), ["Stop", leave === "stop" ? "SessionEnd" : "SessionStart"])
+    assert.equal(f.sent[0].session_id, "ses_a")
+  }
+})
+
+test("a request that --auto does not approve is reported at once", async () => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  f.take()
+  f.event("permission.asked", { ...permission("ses_a", "p"), metadata: { required: true } })
+  assert.deepEqual(f.names(), ["PermissionRequest"])
+})
+
+test("the next instance carries on with the turn, its requests and its queued prompts", async () => {
+  const f = await conversation()
+  const turn = (f.prompt("ses_a", "go"), f.sent[0].turn_id)
+  f.text("ses_a", "m", 0, "first")
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "i2", item: { type: "user", payload: { text: "queued" } } })
+  f.ask("ses_a", "shown")
+  await sleep(40)
+  f.ask("ses_a", "delayed")
+  f.take()
+  const state = f.tracker.handOff()
+  await sleep(40)
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  assert.deepEqual(f.sent, [], "the old instance is silent")
+
+  f.state.active = { ses_a: { type: "running" } }
+  f.permissions.set("ses_a", [permission("ses_a", "delayed")])
+  const next = createTracker({ ctx: f.ctx, send: (hook) => f.sent.push(hook), permissionDelay: 20, state })
+  const event = (type, data) => next.handle({ id: "evt_next", type, data })
+  next.sync()
+  await sleep(40)
+  assert.deepEqual(f.sent.map((h) => [h.hook_event_name, h.turn_id, h.tool_input?.command]), [
+    ["PreInvocation", turn, undefined], ["PermissionRequest", turn, "delayed"],
+  ], "a request answered in between is gone")
+  f.take()
+  event("permission.replied", { sessionID: "ses_a", requestID: "delayed", reply: "once" })
+  event("session.inbox.delivered", { sessionID: "ses_a", inboxID: "i2" })
+  event("session.text.ended", { sessionID: "ses_a", assistantMessageID: "m", ordinal: 1, text: "second" })
+  event("session.execution.succeeded", { sessionID: "ses_a" })
+  assert.deepEqual(f.names(), ["ElicitationResult", "UserPromptSubmit", "MessageDisplay", "Stop"])
+  assert.ok(f.sent.every((h) => h.turn_id === turn))
+  assert.equal(f.sent[1].prompt, "queued")
+  assert.equal(f.sent[3].last_assistant_message, "first\nsecond")
+})
+
+test("a turn that ended during a reload becomes idle", async () => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  const state = f.tracker.handOff()
+  f.take()
+  createTracker({ ctx: f.ctx, send: (hook) => f.sent.push(hook), state }).sync()
+  await sleep(0)
+  assert.deepEqual(f.names(), ["PreInvocation", "SessionStart"])
+})
+
+test("requests that an interrupted session leaves on the screen are refreshed", async () => {
+  const f = await conversation()
+  f.create("ses_kid", "ses_a")
+  f.prompt("ses_a", "go")
+  const calls = []
+  for (const kind of ["permission", "form"]) {
+    f.session[kind].invalidate = (id) => calls.push(`invalidate ${kind} ${id}`)
+    f.session[kind].sync = async (id) => { calls.push(`sync ${kind} ${id}`) }
+  }
+  f.permissions.set("ses_kid", [permission("ses_kid", "dead")])
+  f.event("session.execution.interrupted", { sessionID: "ses_kid" })
+  assert.deepEqual(calls, ["invalidate permission ses_kid", "sync permission ses_kid"])
+})
+
+test("an ending that arrives after the server's answer still belongs to its turn", async () => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  const turn = f.sent[0].turn_id
+  f.text("ses_a", "m", 0, "done")
+  f.take()
+  f.event("server.connected")
+  await sleep(0)
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  await sleep(0)
+  const endings = f.sent.filter((h) => h.hook_event_name === "Stop")
+  assert.deepEqual(endings.map((h) => [h.turn_id, h.last_assistant_message]), [[turn, "done"]])
+  f.take()
+  f.event("session.execution.succeeded", { sessionID: "ses_a" })
+  assert.deepEqual(f.sent, [], "there is no turn to end")
+})
+
+test("reports are always small enough and valid for Yinz", () => {
+  const size = (json) => Buffer.byteLength(json)
+  const huge = "x".repeat(3_000_000)
+  for (const hook of [
+    { hook_event_name: "Stop", last_assistant_message: huge },
+    { hook_event_name: "PermissionRequest", tool_name: "Write", tool_input: { file_path: "a", content: "雪".repeat(1_500_000) } },
+    { hook_event_name: "PreToolUse", tool_name: "x", tool_input: { list: Array.from({ length: 300_000 }, (_, i) => `item ${i}`) } },
+    { hook_event_name: "UserPromptSubmit", prompt: huge },
+  ]) {
+    const json = serialize(hook)
+    assert.ok(size(json) <= 2 * 1024 * 1024, `${hook.hook_event_name}: ${size(json)}`)
+    assert.equal(JSON.parse(json).hook_event_name, hook.hook_event_name)
+  }
+  assert.equal(JSON.parse(serialize({ tool_input: { content: huge, file_path: "a" } })).tool_input.file_path, "a")
+  const prompt = "p".repeat(1_000_000)
+  assert.equal(JSON.parse(serialize({ prompt, other: huge })).prompt, prompt, "Yinz recognizes a prompt by its text")
+  const small = { prompt: "雪 👩‍👧", tool_input: { a: [1, null, true] } }
+  assert.equal(serialize(small), JSON.stringify(small))
+  assert.equal(serialize({ text: "cut \ud83d" }), '{"text":"cut \ufffd"}')
+})
+
+/** A key of provider.base.json, as OpenCode writes it. */
+const providerKey = (name) =>
+  JSON.parse(readFileSync(new URL("../provider.base.json", import.meta.url))).input[name].toLowerCase().replaceAll(" ", "+")
+
+test("the submit key closes suggestions, and waits for the pasted prompt", async () => {
+  const calls = []
+  let layer
+  let focused = { plainText: "" }
+  bindKeys({
+    ui: { slot() {} }, renderer: { get currentFocusedRenderable() { return focused } },
+    keymap: { layer: (factory) => { layer = factory() }, dispatch: (id) => calls.push(id) },
+  })
+  const { run } = layer.commands.find((command) => command.bind === providerKey("submit_key"))
+  run()
+  await sleep(50)
+  assert.deepEqual(calls, [])
+  focused = { plainText: "see @README" }
+  await sleep(50)
+  assert.deepEqual(calls.splice(0), ["prompt.autocomplete.hide", "prompt.submit"])
+  await sleep(50)
+  assert.deepEqual(calls, [], "only once")
+})
+
 test("the clear key leaves shell mode, and presses Escape only there", async () => {
   const calls = []
   const footer = { mode: "shell" }
   let layer
   let text = " "
-  bindClearKey({
+  bindKeys({
     ui: { slot: (claim) => claim.render(footer), dialog: { clear: () => calls.push("dialog") } },
     keymap: { layer: (factory) => { layer = factory() }, dispatch: (id) => { calls.push(id); if (calls.length > 4) text = "" } },
     renderer: {
@@ -1195,7 +1343,7 @@ test("the clear key leaves shell mode, and presses Escape only there", async () 
     },
   })
   const [command] = layer.commands
-  assert.equal(command.bind, JSON.parse(readFileSync(new URL("../provider.base.json", import.meta.url))).input.clear_key.toLowerCase())
+  assert.equal(command.bind, providerKey("clear_key"))
   command.run()
   assert.deepEqual(calls, ["dialog", "prompt.clear", "prompt.clear", "escape"])
   await sleep(200)
@@ -1478,6 +1626,48 @@ test("eager cleanup is idempotent even if navigation fails", async () => {
   await Promise.all([discard(), discard()])
   assert.deepEqual(f.removed, [{ sessionID: "ses_a" }])
   assert.equal(f.listening(), false)
+})
+
+/** A `yinz` that runs `script` with a report on its standard input, and the plugin that uses it. */
+async function reporter(t, script, edit = (text) => text) {
+  const bin = mkdtempSync(join(tmpdir(), "yinz-opencode-"))
+  t.after(() => rmSync(bin, { recursive: true }))
+  writeFileSync(join(bin, "yinz"), `#!/bin/sh\ncd '${bin}'\n${script}\n`, { mode: 0o755 })
+  const { default: plugin } = await load(edit(source.replace('"yinz"', JSON.stringify(join(bin, "yinz")))))
+  const f = eagerFixture()
+  f.ctx.ui.model.current = () => ({ providerID: "mock", modelID: "m1" })
+  f.ctx.data.session = {}
+  return {
+    ctx: f.ctx,
+    start: () => withEnvironment({
+      YINZ_PANE_REF: "fixture", YINZ_REMOTE_PANE_TOKEN: undefined, YINZ_AGENT_PANE: undefined,
+    }, () => plugin.setup(f.ctx)),
+    names: () => existsSync(join(bin, "reports"))
+      ? [...readFileSync(join(bin, "reports"), "utf8").matchAll(/"hook_event_name":"(\w+)"/g)].map((match) => match[1]) : [],
+  }
+}
+
+test("a report that Yinz did not accept is sent again, in order", async (t) => {
+  const f = await reporter(t, "if [ ! -e failed ]; then touch failed; exit 1; fi\ncat >> reports", (text) => text.replace("[250, 1_000]", "[20, 20]"))
+  const shutdown = f.start()
+  await sleep(200)
+  assert.deepEqual(f.names(), ["SessionStart"])
+  await shutdown()
+  assert.deepEqual(f.names(), ["SessionStart", "SessionEnd"])
+})
+
+test("a reload keeps the session in Yinz, and disabling the plugin ends it", async (t) => {
+  const f = await reporter(t, "cat >> reports", (text) => text.replace("RELOAD_MS = 3_000", "RELOAD_MS = 150"))
+  f.ctx.renderer = { isDestroyed: false }
+  const first = f.start()
+  await sleep(50)
+  await first()
+  const second = f.start()
+  await sleep(300)
+  assert.deepEqual(f.names(), ["SessionStart"])
+  await second()
+  await sleep(300)
+  assert.deepEqual(f.names(), ["SessionStart", "SessionEnd"])
 })
 
 test("reports still arrive after an upgrade moved the Yinz binary", async (t) => {

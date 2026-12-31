@@ -53,9 +53,13 @@ The `auto` and `skip` permission modes both start OpenCode with `--auto`.
   first prompt. In panes that Yinz launches as agents, the hook opens an empty one and removes it
   on exit if it was not used. Set `YINZ_OPENCODE_EAGER_SESSION=0` to turn this off. You must then
   type the first prompt yourself, as you do in an OpenCode started from a shell or after `/new`.
-- **F20.** Yinz presses F20 before each prompt it sends. The hook makes that key clear the draft,
-  close an open dialog and leave `!` shell mode. OpenCode's own clear key, Ctrl+C, quits when the
-  prompt is empty.
+- **Ctrl+Alt+Shift+F11 and F12.** Yinz presses these around each prompt it sends, and only the hook
+  gives them a meaning. F11 clears the draft, closes an open dialog and leaves `!` shell mode;
+  OpenCode's own Ctrl+C quits when the prompt is empty. F12 submits; Enter would pick a suggestion
+  after an `@` mention, or approve a permission request. Without the current hook, prompts are typed
+  but not submitted, so repeat step 2 and restart OpenCode after an update.
+- **`--auto`.** OpenCode briefly asks before it approves by itself. The hook therefore reports such a
+  request only after 3 seconds, or at once if OpenCode marks it as one for a person.
 - **No prompts while busy.** Yinz refuses to send a prompt during a turn. You can still type one.
 - **Model and effort.** OpenCode v2 has no flags for them, so choose them inside OpenCode.
 - **Subagents** count as part of the conversation that started them.
@@ -69,6 +73,7 @@ The `auto` and `skip` permission modes both start OpenCode with `--auto`.
 | `provider.base.json` | How to launch, resume and type into OpenCode. |
 | `provider.json` | Generated from the files above. Do not edit it. |
 | `src/main.rs` | Registers `provider.json` with Yinz. |
+| `e2e/` | End-to-end tests with the real Yinz and OpenCode. |
 
 After a change:
 
@@ -80,3 +85,23 @@ cargo build --release --locked --bin yinz-opencode
 yinz hooks install --agent ./plugin.kdl
 yinz plugins reload opencode
 ```
+
+### End-to-end tests
+
+```sh
+cargo build --release --locked --bin yinz-opencode
+node --test e2e/
+```
+
+They take under a minute and need Linux, `script`, and `yinz` and `opencode` on `PATH`. Each file
+starts its own Yinz session and OpenCode server with a separate home, sockets and ports, so your own
+are not touched. The model is a script in the test, and outside network access is blocked.
+
+The tests send prompts and press keys as Yinz and a person would. They then compare the state that
+Yinz shows with what OpenCode's server says. `todo` marks a known bug: remove it with the fix.
+
+| Variable | Effect |
+| --- | --- |
+| `E2E_SEEDS=100-140` | Other seeds for the random test. The default is `1-8`. |
+| `E2E_STEPS=60` | Longer random runs. The default is 18 steps. |
+| `E2E_KEEP=1` | Keep the sandbox directories, with their logs. |

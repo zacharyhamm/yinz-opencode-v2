@@ -22,6 +22,22 @@ const REPORT_TIMEOUT_MS = 10_000
 const EXIT_TIMEOUT_MS = 1_500
 const MAX_PROMPTS = 200
 const LATE_PASTE_MS = 150
+/** `clear_key` and `submit_key` in provider.base.json. */
+const CLEAR_KEY = "ctrl+alt+shift+f11"
+const SUBMIT_KEY = "ctrl+alt+shift+f12"
+/** How long the submit key waits for a paste that OpenCode has not inserted yet. */
+const PASTE_TIMEOUT_MS = 1_000
+/** How long an automatic approval may take before the request counts as one for a person. */
+const APPROVAL_MS = 250
+/** With --auto, OpenCode approves everything that it does not mark as required. */
+const AUTO_APPROVAL_MS = 3_000
+/** Yinz refuses larger reports, and itself keeps at most 256 KiB of one. */
+const MAX_REPORT_BYTES = 2 * 1024 * 1024
+const LONG_TEXT = 256_000
+/** Pauses before a report that Yinz did not accept is sent again. */
+const RETRY_MS = [250, 1_000]
+/** A plugin that was reloaded is back within this time. One that was disabled is not. */
+const RELOAD_MS = 3_000
 /** The session ID of forms that belong to a location, such as questions from MCP servers. */
 const GLOBAL = "global"
 
@@ -47,13 +63,17 @@ const samePlace = (a, b) => !!a && !!b && a.directory === b.directory && (a.work
 const activeSessions = (value) => record(value) && Object.values(value).every((status) => status?.type === "running")
 
 /** Turns OpenCode events into Yinz hook events for the conversation on screen. */
-export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 150, opening = () => false }) {
+export function createTracker({ ctx, send, permissionDelay = APPROVAL_MS, busyDelay = 150, opening = () => false, state }) {
   /** Session on screen, null on the home screen, undefined before the first look. */
   let current
   /** The running execution of `current`. */
   let turn
   /** Source for SessionStart once we know the composer really is idle. */
   let idlePending
+  /** A turn that the server no longer runs, but whose ending has not arrived yet. */
+  let missed
+  /** Endings of turns, held while a person is still needed. See `endExecution`. */
+  let endings = []
   let suspended = false
   let stopped = false
   /** Failed reads stay pending for the next route poll. */
@@ -196,13 +216,21 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
       reportWait()
     }
     // With --auto, OpenCode asks and then answers by itself. Do not call a person for that.
-    if (wait.name === "PermissionRequest" && permissionDelay) wait.timer = setTimeout(ready, permissionDelay)
-    else ready()
+    if (wait.name === "PermissionRequest" && permissionDelay && !wait.required) {
+      wait.timer = setTimeout(ready, permissionDelay)
+    } else {
+      ready()
+    }
+  }
+
+  function reportEndings() {
+    for (const { name, fields } of endings.splice(0)) emit(name, fields)
   }
 
   function reportIdle() {
-    if (!idlePending || turn || waits.size || needsActive || needsWaits || suspended) return
-    emit("SessionStart", { source: idlePending })
+    if (turn || waits.size || needsActive || needsWaits || suspended) return
+    reportEndings()
+    if (idlePending) emit("SessionStart", { source: idlePending })
     idlePending = undefined
   }
 
@@ -212,7 +240,8 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     if (foreground) return
     if (previous) {
       if (turn) return emit(rejected ? "PermissionDenied" : "ElicitationResult")
-      idlePending = "resume"
+      // The ending of a turn makes the pane idle too, and says more.
+      if (!endings.length) idlePending = "resume"
     }
     // Even an automatic approval may be the last thing holding back the parent's idle state.
     reportIdle()
@@ -251,11 +280,13 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     const resource = request.resources?.join(" ")
     const input = call?.input
       ?? (action === "shell" ? { command: resource } : FILE_TOOLS.has(action) ? { path: resource } : { resource })
-    return addWait(request, "PermissionRequest", {
+    const wait = addWait(request, "PermissionRequest", {
       tool_name: toolName(action),
       tool_use_id: key,
       tool_input: toolInput(action, input),
     })
+    wait.required = request.metadata?.required === true
+    return wait
   }
 
   function addForm(form) {
@@ -276,6 +307,7 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
   function startTurn(id, attached = false) {
     clearTimeout(turn?.timer)
     idlePending = undefined
+    missed = undefined
     turn = { id }
     if (attached) {
       if (!foreground) emit("PreInvocation")
@@ -301,12 +333,35 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     return [...parts].sort(([a], [b]) => a - b).map(([, text]) => text).join("\n")
   }
 
+  /**
+   * Remove dead requests from the screen. OpenCode keeps showing those of an interrupted session,
+   * and Yinz's prompts cannot get past them.
+   */
+  function refreshRequests(sessionID) {
+    for (const kind of ["permission", "form"]) {
+      const store = ctx.data.session[kind]
+      if (!store?.list(sessionID)?.length) continue
+      store.invalidate?.(sessionID)
+      Promise.resolve(store.sync(sessionID)).catch(() => {})
+    }
+  }
+
   function endExecution(sessionID, name, fields) {
     clearActivity(sessionID)
+    try { refreshRequests(sessionID) } catch {}
     if (sessionID !== current) return resume()
     clearTimeout(turn?.timer)
-    idlePending = waits.size || needsActive || needsWaits ? "resume" : undefined
-    emit(name, { last_assistant_message: lastAssistantMessage(), ...fields, archive_only: idlePending ? true : undefined })
+    turn ??= missed
+    missed = undefined
+    if (!turn) return resume()
+    const ending = { turn_id: turn.id, last_assistant_message: lastAssistantMessage(), ...fields }
+    // An ending makes the pane idle, and Yinz sends prompts to an idle pane. While a worker's
+    // request is on screen, or may be, hold the ending back. Yinz completes the turn when it comes.
+    if (!suspended && (waits.size || needsActive || needsWaits)) endings.push({ name, fields: ending })
+    else {
+      reportEndings()
+      emit(name, ending)
+    }
     turn = undefined
     reportWait()
   }
@@ -335,8 +390,10 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     if (running.has(current)) {
       if (!turn) startTurn(running.get(current), true)
     } else if (turn) {
-      // We missed the ending. Its result is unknown, so never synthesize a Stop.
+      // The ending was missed, or is still on its way. Its result is unknown, so never synthesize
+      // a Stop.
       clearTimeout(turn.timer)
+      missed = turn
       turn = undefined
       idlePending = "resume"
     }
@@ -416,7 +473,7 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     reportWait()
     if (previous && !foreground) {
       if (turn) emit("PreInvocation")
-      else idlePending = "resume"
+      else if (!endings.length) idlePending = "resume"
     }
   }
 
@@ -445,7 +502,8 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     if (id !== current) {
       clearActivity()
       clearTimeout(turn?.timer)
-      turn = undefined
+      turn = missed = undefined
+      reportEndings()
       current = id
     }
     needsWaits = true
@@ -650,6 +708,22 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
     }
   }
 
+  function end() {
+    reportEndings()
+    if (current !== undefined || suspended) emit("SessionEnd")
+  }
+
+  // Carry on where the instance before a plugin reload stopped. Events were missed in between,
+  // as in a lost connection, and are made up for in the same way.
+  if (state) {
+    ({ current, turn, missed, idlePending, endings, suspended, haveSnapshot, attachment, foreground } = state)
+    for (const [mine, theirs] of [[parents, state.parents], [running, state.running], [prompts, state.prompts],
+      [tools, state.tools], [waits, state.waits]]) for (const [key, value] of theirs) mine.set(key, value)
+    needsActive = true
+    needsWaits = current !== undefined
+    if (turn && !foreground && !suspended) emit("PreInvocation")
+  }
+
   return {
     handle,
     sync,
@@ -659,38 +733,108 @@ export function createTracker({ ctx, send, permissionDelay = 250, busyDelay = 15
       restoring = undefined
       clearActivity()
       clearTimeout(turn?.timer)
-      if (current !== undefined || suspended) emit("SessionEnd")
+      end()
     },
+    /** Stop without ending the session in Yinz. Returns the `state` for the next instance. */
+    handOff() {
+      stopped = true
+      restoring = undefined
+      clearTimeout(turn?.timer)
+      for (const wait of waits.values()) {
+        clearTimeout(wait.timer)
+        wait.timer = undefined
+      }
+      return {
+        current, turn, missed, idlePending, endings, suspended, haveSnapshot, attachment, foreground,
+        parents, running, prompts, tools, waits,
+      }
+    },
+    /** End the session after all, when no instance took over. */
+    end,
   }
 }
 
-/** Sends reports to whoever owns the pane, one at a time. */
-function createSender(env) {
+/** The report as JSON that Yinz accepts. A report it refuses could leave the pane busy for good. */
+export function serialize(hook) {
+  const fits = (json) => Buffer.byteLength(json) <= MAX_REPORT_BYTES
+  // Half of a surrogate pair, as from text cut in the middle of an emoji, is not valid JSON to Yinz.
+  const write = (value, limit = Infinity, keep) => JSON.stringify(value, (_, text) =>
+    typeof text !== "string" ? text : (text.length > limit && text !== keep ? `${text.slice(0, limit)}…` : text).toWellFormed())
+  let json = write(hook)
+  // Yinz recognizes a prompt by its whole text, so shorten that last.
+  for (const keep of [hook.prompt, undefined]) {
+    for (let limit = LONG_TEXT; !fits(json) && limit > 1_000; limit /= 4) json = write(hook, limit, keep)
+  }
+  return fits(json) ? json : write({ ...hook, tool_input: undefined, tool_response: undefined }, 1_000)
+}
+
+/** Sends reports to whoever owns the pane, one at a time, after those of the instance before. */
+function createSender(env, before = Promise.resolve()) {
   // A remote pane has both, and its pane reference names a session on another machine.
   const args = env[TOKEN_ENV]
     ? ["--pty-broker", "report", KIND]
     : ["action", "agent-report", "--hook-json", "--kind", KIND]
-  let queue = Promise.resolve()
+  let queue = before
+  let closing = false
+  /** After a report failed for good, try the next ones only once until Yinz answers again. */
+  let failing = false
+  /** Whether Yinz accepted the report. */
   const run = (json) => new Promise((resolve) => {
     let child
     try {
       // An upgrade can move the binary that installed this hook.
       child = spawn(existsSync(YINZ) ? YINZ : "yinz", args, { stdio: ["pipe", "ignore", "ignore"], timeout: REPORT_TIMEOUT_MS })
     } catch {
-      return resolve()
+      return resolve(false)
     }
-    child.on("error", resolve)
-    child.on("close", resolve)
+    child.on("error", () => resolve(false))
+    child.on("close", (code) => resolve(code === 0))
     child.stdin.on("error", () => {})
     child.stdin.end(json)
   })
+  /** Yinz gives up on a report after a second, as on a busy machine. It ignores repeated ones. */
+  async function deliver(json) {
+    let accepted = await run(json)
+    for (const pause of RETRY_MS) {
+      if (accepted || failing || closing) break
+      await new Promise((resolve) => setTimeout(resolve, pause))
+      accepted = await run(json)
+    }
+    failing = !accepted
+  }
   return {
     send(hook) {
-      const json = JSON.stringify(hook)
-      queue = queue.then(() => run(json))
+      const json = serialize(hook)
+      queue = queue.then(() => deliver(json))
     },
     drained: () => queue,
+    /** Stop repeating reports: there is little time left. */
+    close() { closing = true },
   }
+}
+
+/** Where a plugin reload leaves the tracker's state for the instance after it. */
+const HANDOFF = Symbol.for("yinz-opencode.handoff")
+const HANDOFF_VERSION = 1
+
+/** Leave the state behind, and end the session if nobody takes it: the plugin was disabled. */
+function leaveHandoff(tracker, sender) {
+  const handoff = { version: HANDOFF_VERSION, state: tracker.handOff(), drained: sender.drained, end: tracker.end }
+  globalThis[HANDOFF] = handoff
+  setTimeout(() => {
+    if (globalThis[HANDOFF] !== handoff) return
+    delete globalThis[HANDOFF]
+    tracker.end()
+  }, RELOAD_MS).unref?.()
+}
+
+function takeHandoff() {
+  const handoff = globalThis[HANDOFF]
+  delete globalThis[HANDOFF]
+  if (!handoff || handoff.version === HANDOFF_VERSION) return handoff
+  // Another version of this hook left it. Its state may look different, so start afresh.
+  handoff.end()
+  return { drained: handoff.drained }
 }
 
 /** Where a plugin reload leaves the unused conversation on screen for the instance after it. */
@@ -794,10 +938,16 @@ const ESCAPE = {
 }
 
 /**
- * Give Yinz a key that readies the composer. It presses one before each prompt it sends, and
- * OpenCode's own, Ctrl+C, quits when there is nothing to clear. Few keyboards have an F20 key.
+ * Give Yinz its own keys, which hardly anyone presses, to ready the composer and to submit.
+ *
+ * - CLEAR_KEY comes before each prompt. OpenCode's own, Ctrl+C, quits when there is nothing to clear.
+ * - SUBMIT_KEY submits. Enter would accept a suggestion instead when the prompt ends in a mention,
+ *   and would approve a permission request that has just appeared.
+ *
+ * In a pane that has just started, Yinz still sends keys in the older encoding, where OpenCode does
+ * not know F13 and up. F11 and F12 with modifiers are the same in both.
  */
-export function bindClearKey(ctx) {
+export function bindKeys(ctx) {
   // The prompt's footer is told the input mode. This adds nothing to it.
   let footer
   ctx.ui.slot({ append: "prompt.footer", render: (input) => { footer = input; return null } })
@@ -808,11 +958,22 @@ export function bindClearKey(ctx) {
   const leaveShellMode = () => {
     if (footer?.mode === "shell") ctx.renderer.keyInput.processParsedKey(ESCAPE)
   }
+  const submit = (deadline) => {
+    // Nothing is submitted while something else, such as a permission request, has the focus.
+    const text = ctx.renderer.currentFocusedRenderable?.plainText
+    if (text !== undefined && !text.trim() && Date.now() < deadline) {
+      setTimeout(() => { try { submit(deadline) } catch {} }, 20)
+      return
+    }
+    // OpenCode does not submit while suggestions are open.
+    ctx.keymap.dispatch("prompt.autocomplete.hide")
+    ctx.keymap.dispatch("prompt.submit")
+  }
   ctx.keymap.layer(() => ({
     mode: "global",
     priority: 100,
     commands: [{
-      bind: "f20",
+      bind: CLEAR_KEY,
       title: "Clear the prompt for Yinz",
       run() {
         // A dialog, such as the release highlights after an update, would swallow the prompt.
@@ -832,6 +993,10 @@ export function bindClearKey(ctx) {
           } catch {}
         }, LATE_PASTE_MS)
       },
+    }, {
+      bind: SUBMIT_KEY,
+      title: "Submit the prompt for Yinz",
+      run: () => submit(Date.now() + PASTE_TIMEOUT_MS),
     }],
   }))
 }
@@ -846,13 +1011,17 @@ export default {
         return action()
       } catch {}
     }
-    quietly(() => bindClearKey(ctx))
-    const sender = createSender(env)
+    quietly(() => bindKeys(ctx))
+    const handoff = takeHandoff()
+    const sender = createSender(env, handoff?.drained())
     const route = ctx.ui.router.current()
     const unused = route.type === "session" && route.sessionID === globalThis[UNUSED] ? route.sessionID : undefined
     delete globalThis[UNUSED]
     let creating = opensConversation(env, process.argv, route)
-    const tracker = createTracker({ ctx, send: sender.send, opening: () => creating })
+    const tracker = createTracker({
+      ctx, send: sender.send, opening: () => creating, state: handoff?.state,
+      permissionDelay: process.argv.includes("--auto") ? AUTO_APPROVAL_MS : APPROVAL_MS,
+    })
     const unlisten = ctx.data.listen(({ details }) => quietly(() => tracker.handle(details)))
 
     let poll
@@ -876,7 +1045,15 @@ export default {
       stopped = true
       clearInterval(poll)
       quietly(unlisten)
-      quietly(tracker.stop)
+      if (ctx.renderer && !ctx.renderer.isDestroyed) quietly(() => leaveHandoff(tracker, sender))
+      else {
+        sender.close()
+        // Closing a pane sends this signal twice, and OpenCode quits at once on the second. It is
+        // already on its way out, so give it the time to finish.
+        const deadline = Date.now() + EXIT_TIMEOUT_MS
+        process.removeAllListeners("SIGHUP").on("SIGHUP", () => { if (Date.now() > deadline) process.exit(1) })
+        quietly(tracker.stop)
+      }
       let timer
       const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(false), EXIT_TIMEOUT_MS) })
       // Share one deadline, and handle both results even if the timer wins the race.
