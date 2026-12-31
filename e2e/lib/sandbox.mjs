@@ -117,7 +117,7 @@ async function startSandbox({ mcp = false, web = false, permissions, models, con
   // The manifest without its build step: the binary is built once, before the tests.
   const binary = join(REPO, "target/release/yinz-opencode")
   if (!existsSync(binary) || !readFileSync(binary).includes(readFileSync(join(REPO, "provider.json")))) {
-    throw new Error("The plugin is not built from this provider.json. Run `cargo build --release --locked --bin yinz-opencode`")
+    throw new Error("The plugin is not built from this provider.json. Run `cargo build --release --locked --bin yinz-opencode --target-dir target`")
   }
   cpSync(binary, path("plugin/target/release/yinz-opencode"))
   cpSync(join(REPO, "provider.json"), path("plugin/provider.json"))
@@ -164,9 +164,12 @@ drop='${path("reports")}'/"$YINZ_PANE_ID.drop"
 if [ -f "$drop" ]; then
   case $json in *'"hook_event_name":"'"$(cat "$drop")"'"'*) rm "$drop"; exit 1;; esac
 fi
+busy='${path("reports")}'/"$YINZ_PANE_ID.busy.$$"
+: > "$busy"
 printf '%s' "$json" | '${yinz}' "$@"
 code=$?
 printf '{"code":%s,"at":%s,"hook":%s}\\n' "$code" "$(date +%s%3N)" "$json" >> '${path("reports")}'/"$YINZ_PANE_ID"
+rm -f "$busy"
 exit $code
 `)
   chmodSync(recorder, 0o755)
@@ -261,11 +264,18 @@ exit $code
 
 function createPane(box, id, cwd, reports) {
   const number = id.replace("terminal_", "")
+  /** Yinz acts on a report before the recorder has written it down. What is seen next must include it. */
+  async function recorded(result) {
+    const value = await result
+    const deadline = Date.now() + 2_000
+    while (Date.now() < deadline && readdirSync(reports).some((name) => name.startsWith(`${number}.busy.`))) await sleep(10)
+    return value
+  }
 
   const pane = {
     id, cwd,
     async status() {
-      const result = await box.json(["agent", "status", id, "--json"])
+      const result = await recorded(box.json(["agent", "status", id, "--json"]))
       const entry = result.agents[0]
       return {
         outcome: result.outcome,
@@ -292,11 +302,11 @@ function createPane(box, id, cwd, reports) {
       await pane.keys("Enter")
     },
     prompt: (text, { wait = true, timeout = "10s", flags = [] } = {}) =>
-      box.json(["agent", "prompt", id, "--file", "-", "--json", "--timeout", timeout, ...(wait ? ["--wait"] : []), ...flags], { input: text }),
+      recorded(box.json(["agent", "prompt", id, "--file", "-", "--json", "--timeout", timeout, ...(wait ? ["--wait"] : []), ...flags], { input: text })),
     wait: (submission, timeout = "10s") =>
-      box.json(["agent", "wait", id, "--submission", submission, "--timeout", timeout, "--json"]),
+      recorded(box.json(["agent", "wait", id, "--submission", submission, "--timeout", timeout, "--json"])),
     /** Wait until the agent is idle and its background work is done, as Yinz sees it. */
-    idle: (timeout = "15s") => box.json(["agent", "wait", id, "--until", "idle", "--timeout", timeout, "--json"]),
+    idle: (timeout = "15s") => recorded(box.json(["agent", "wait", id, "--until", "idle", "--timeout", timeout, "--json"])),
     /** Go to the other conversation of a pane that has two. */
     async switchConversation() {
       await pane.enter("/sessions")

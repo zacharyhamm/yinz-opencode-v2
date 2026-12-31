@@ -119,6 +119,39 @@ suite("requests", { mcp: true }, (scenario) => {
     await pane.agrees()
   })
 
+  // Yinz presses these keys around a prompt to a busy agent, which can ask something just then.
+  scenario("Yinz's keys do not dismiss an MCP server's question or run its answer", async ({ spawn, model }) => {
+    const pane = await spawn()
+    model.on("M-KEYS", call("execute", { code: "return await tools.helper.ask({})" }), say("noted"))
+    await start(pane, "M-KEYS")
+    const { session } = await waiting(pane)
+    await sleep(300)
+    await pane.keys("Ctrl Alt Shift F11")
+    await sleep(500)
+    await pane.type("/new")
+    await sleep(200)
+    await pane.keys("Ctrl Alt Shift F12")
+    await sleep(500)
+    const { status, shared } = await waiting(pane)
+    assert.deepEqual([status.session, shared.length], [session, 1], await pane.describe())
+  })
+
+  scenario("Yinz's clear key does not reject a permission request over shell mode", async ({ spawn, model }) => {
+    const pane = await spawn()
+    const g = gate()
+    model.on("P-KEYS", hold(g, shell("true")), say("ran"))
+    await start(pane, "P-KEYS")
+    await g.reached
+    await pane.type("!")
+    await sleep(400)
+    g.open()
+    await waiting(pane)
+    await sleep(300)
+    await pane.keys("Ctrl Alt Shift F11")
+    await sleep(500)
+    assert.equal((await waiting(pane)).permissions.length, 1, await pane.describe())
+  })
+
   scenario("an interrupted MCP question ends the wait", async ({ spawn, model, api }) => {
     const pane = await spawn()
     model.on("M-INT", call("execute", { code: "return await tools.helper.ask({})" }))

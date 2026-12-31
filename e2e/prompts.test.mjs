@@ -173,7 +173,8 @@ suite("prompts", {}, (scenario) => {
     const { submission_id } = await pane.prompt("ASKS", { wait: false })
     await pane.state("Waiting")
     assert.equal((await pane.prompt("interrupting", { timeout: "2s" })).outcome, "rejected")
-    assert.ok((await pane.screen()).includes("Permission required"))
+    // Yinz can know of the request before OpenCode has drawn it.
+    await pane.shows("Permission required")
     await pane.keys("Enter")
     await pane.state("Idle")
     assert.equal((await pane.wait(submission_id)).outcome, "completed")

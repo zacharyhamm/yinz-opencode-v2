@@ -10,14 +10,14 @@ const model = (name, efforts) => ({
 })
 const models = { m1: model("M1", ["low", "high"]), m2: model("M2", ["low", "high"]), plain: model("Plain", []) }
 
-suite("launch options", { models }, (scenario) => {
-  /** The model and effort of the turn that answered `text`. */
-  async function used(pane, api) {
-    const { session } = await pane.agrees()
-    const { model } = await api("GET", `/session/${session}`)
-    return [model.id, model.variant === "default" ? undefined : model.variant]
-  }
+/** The model and effort of the turn that answered last. */
+async function used(pane, api) {
+  const { session } = await pane.agrees()
+  const { model } = await api("GET", `/session/${session}`)
+  return [model.id, model.variant === "default" ? undefined : model.variant]
+}
 
+suite("launch options", { models }, (scenario) => {
   for (const [flags, expected] of [
     [["--model", "mock/m2"], ["m2", undefined]],
     [["--model", "m2", "--effort", "high"], ["m2", "high"]],
@@ -77,13 +77,22 @@ suite("launch options", { models }, (scenario) => {
     assert.deepEqual(await used(pane, api), ["m2", "low"])
   })
 
-  scenario("an effort that the model lacks is reported and left out", async ({ spawn, api }) => {
-    const pane = await spawn({ flags: ["--model", "mock/plain", "--effort", "high"], ready: false })
-    await pane.shows("has no effort high")
-    await pane.ready()
-    assert.equal((await pane.prompt("hello")).outcome, "completed")
-    assert.deepEqual(await used(pane, api), ["plain", undefined])
-  })
+  for (const how of ["--session", "--continue"]) {
+    scenario(`a conversation resumed with ${how} switches before its opening prompt`, async ({ spawn, api, model }) => {
+      const first = await spawn()
+      await first.prompt("hello")
+      const { session } = await first.status()
+      await first.close()
+      const text = model.on(`resume with ${how}`, say("resumed"))
+      const args = [...(how === "--session" ? [how, session] : [how]), `--prompt=${text}`]
+      const pane = await spawn({ cwd: first.cwd, flags: ["--model", "mock/m2"], args, ready: false })
+      await until(() => pane.names().includes("Stop"), "the answer", { timeout: 12_000, explain: pane.describe })
+      assert.deepEqual(await used(pane, api), ["m2", undefined])
+      assert.equal(pane.hooks().find((hook) => hook.prompt).model, "mock/m2")
+      assert.equal(model.requests.filter((request) => request.key === text && request.tools).length, 1)
+      assert.ok(!(await pane.screen()).split("\n").slice(-6).join("\n").includes(text), await pane.describe())
+    })
+  }
 
   scenario("a model that does not exist is not replaced in silence", async ({ spawn, model }) => {
     const pane = await spawn({ flags: ["--model", "mock/nope"], args: ["--prompt=UNKNOWN MODEL"], ready: false })
@@ -124,5 +133,17 @@ suite("launch options", { models }, (scenario) => {
 
   scenario("Yinz offers OpenCode as a workflow worker", async ({ json }) => {
     assert.ok((await json(["agent", "launch-support", "--json"])).prompt_kinds.includes("opencode"))
+  })
+})
+
+// OpenCode shows what fails in any pane of its server, in place of the message before. So this one
+// has a server of its own.
+suite("launch messages", { models }, (scenario) => {
+  scenario("an effort that the model lacks is reported and left out", async ({ spawn, api }) => {
+    const pane = await spawn({ flags: ["--model", "mock/plain", "--effort", "high"], ready: false })
+    await pane.shows("has no effort high")
+    await pane.ready()
+    assert.equal((await pane.prompt("hello")).outcome, "completed")
+    assert.deepEqual(await used(pane, api), ["plain", undefined])
   })
 })

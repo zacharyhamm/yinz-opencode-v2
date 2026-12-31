@@ -40,9 +40,16 @@ const RETRY_MS = [250, 1_000]
 const RELOAD_MS = 3_000
 /** How long a finished background task may take to start the turn that uses its result. */
 const RESULT_MS = 10_000
+/**
+ * The same if the result already waits as its conversation is interrupted or first looked at. OpenCode
+ * goes on with it at once, or not before the next prompt.
+ */
+const RESUME_MS = 2_000
 /** How long OpenCode may take to announce the result of a background task that ended. */
 const ENDED_MS = 3_000
 const COMPOSER_POLL_MS = 100
+/** How long OpenCode may take to find and show the conversation of `--continue`. */
+const RESUMED_MS = 3_000
 /** Pause before a request that was withdrawn, or an answer that did not fit, is offered again. */
 const RETRY_OFFER_MS = 3_000
 /** A draft that is gone sooner, such as a prompt that Yinz types, is not worth a report. */
@@ -80,7 +87,8 @@ const activeSessions = (value) => record(value) && Object.values(value).every((s
 
 /** Turns OpenCode events into Yinz hook events for the conversation on screen. */
 export function createTracker({
-  ctx, send, permissionDelay = APPROVAL_MS, busyDelay = 150, opening = () => false, fresh = () => false, offer, state,
+  ctx, send, permissionDelay = APPROVAL_MS, busyDelay = 150, opening = () => false, fresh = () => false,
+  unasked = () => false, offer, state,
 }) {
   /** Session on screen, null on the home screen, undefined before the first look. */
   let current
@@ -97,6 +105,8 @@ export function createTracker({
   /** Failed reads stay pending for the next route poll. */
   let needsActive = false
   let needsWaits = false
+  /** How often the forms of the location could not be read, one after another. */
+  let sharedFailures = 0
   let restoring
   /** Session ID to parent ID, or null for a conversation of its own. */
   const parents = new Map()
@@ -286,7 +296,11 @@ export function createTracker({
 
   function reportWait(force = false) {
     const next = selectWait()
-    if (next && (force || next !== foreground)) emit(next.name, next.fields)
+    if (next && (force || next !== foreground)) {
+      emit(next.name, next.fields)
+      const call = next.name === "PreToolUse" && tools.get(next.fields.tool_use_id)
+      if (call) call.held = false
+    }
     foreground = next
   }
 
@@ -307,9 +321,16 @@ export function createTracker({
       reportWait()
       offerWait(wait)
     }
-    // With --auto, OpenCode asks and then answers by itself. Do not call a person for that.
+    // With --auto, OpenCode asks and then answers by itself. Do not call a person for that. Its
+    // settings can say the same. Then only the screen, which asks nothing, tells.
     if (wait.name === "PermissionRequest" && permissionDelay && !wait.required) {
-      wait.timer = setTimeout(ready, permissionDelay)
+      let waited = 0
+      const look = () => {
+        waited += permissionDelay
+        if (waited < AUTO_APPROVAL_MS && unasked()) wait.timer = setTimeout(look, permissionDelay)
+        else ready()
+      }
+      wait.timer = setTimeout(look, permissionDelay)
     } else {
       ready()
     }
@@ -469,7 +490,9 @@ export function createTracker({
     // proves that an earlier empty read cannot be used to discard an in-flight turn.
     const finished = (id) => !Object.hasOwn(active, id) && !snapshot.activity.has(id)
     for (const id of running.keys()) {
-      if (finished(id)) running.delete(id)
+      if (!finished(id)) continue
+      running.delete(id)
+      keepResults(id, RESUME_MS)
     }
     for (const id of Object.keys(active)) {
       if (!snapshot.executions.has(id)) ensureExecution(id)
@@ -507,14 +530,16 @@ export function createTracker({
         store.invalidate?.(id, place)
         await store.sync(id, place)
         if (restoring !== snapshot) return
+        if (id === GLOBAL) sharedFailures = 0
         const list = store.list(id, place) ?? []
         return { id, kind, list: list.filter((item) => item.sessionID === id) }
       } catch {
         // A deleted session has no requests left. Asking again would hold back idle for good.
         if (session.missing?.(id)) return { id, kind, list: [] }
         // Keep the previous requests for this list. Other lists can still make progress. An
-        // OpenCode without location forms must not hold back idle.
-        if (id !== GLOBAL) failed = true
+        // OpenCode without location forms must not hold back idle, so ask for those only a few times.
+        if (id === GLOBAL) sharedFailures++
+        else failed = true
       }
     }
     const loadSession = (id) => [load(id, "permission"), load(id, "form")]
@@ -588,7 +613,7 @@ export function createTracker({
         // Also those that events have named already: only the list says to whom they belong.
         if (job.status === "running" ? !settled.has(job.id) : !jobs.get(job.id)?.ended) trackJob(job, root, true)
       }
-      for (const item of inbox) if (!settled.has(item.id)) trackResult(root, item.id, item)
+      for (const item of inbox) if (!settled.has(item.id)) trackResult(root, item.id, item, RESUME_MS)
       workFailures = 0
     } catch {
       workFailures++
@@ -620,12 +645,20 @@ export function createTracker({
     } else settle(job.id)
   }
 
-  function trackResult(sessionID, inboxID, item) {
+  /** When a result began to wait that is given up in `left` ms. */
+  const waitingSince = (left) => Date.now() - RESULT_MS + left
+
+  /** What waits in a conversation has `left` ms to start its next turn. */
+  function keepResults(sessionID, left) {
+    for (const result of results.values()) if (result.sessionID === sessionID) result.at = waitingSince(left)
+  }
+
+  function trackResult(sessionID, inboxID, item, left = RESULT_MS) {
     const metadata = item?.type === "synthetic" && item.payload?.metadata
     if (!metadata?.source || results.has(inboxID)) return
     // What a person ran with `!` also waits here, but it is no job and starts no turn.
     if (metadata.source === "shell" && !metadata.jobID) return
-    results.set(inboxID, { sessionID, task: metadata.childID ?? metadata.shellID ?? inboxID, at: Date.now() })
+    results.set(inboxID, { sessionID, task: metadata.childID ?? metadata.shellID ?? inboxID, at: waitingSince(left) })
     const id = metadata.childID ?? metadata.jobID
     const job = jobs.get(id)
     if (job?.ended) jobs.delete(id)
@@ -636,7 +669,10 @@ export function createTracker({
   function expireResults() {
     for (const [id, { ended }] of jobs) if (ended && Date.now() - ended > ENDED_MS) jobs.delete(id)
     for (const [id, { sessionID, at }] of results) {
-      if (!running.has(sessionID) && Date.now() - at > RESULT_MS) results.delete(id)
+      if (running.has(sessionID) || Date.now() - at <= RESULT_MS) continue
+      results.delete(id)
+      // It stays in the inbox until the next prompt, so a later list has it again.
+      noteSettled(id)
     }
   }
 
@@ -673,8 +709,13 @@ export function createTracker({
       reportedComposer = undefined
     }
     needsWaits = true
+    sharedFailures = 0
     idlePending = undefined
-    if (!id) return emit("SessionStart", { source: first ? "startup" : "clear" })
+    if (!id) {
+      emit("SessionStart", { source: first ? "startup" : "clear" })
+      // Back from a plugin page, a form of this location can still be on the screen.
+      return reportWait(true)
+    }
 
     if (!turn && execution) startTurn(execution, true)
     else if (turn) {
@@ -710,6 +751,7 @@ export function createTracker({
         }
       }
     }
+    if (poll && sharedFailures && sharedFailures < 5 && !restoring) needsWaits = true
     // A stream of text deltas must not hammer a failing server with retries.
     if ((changed || poll) && !restoring && (needsActive || needsWaits)) reconcile().catch(() => {})
     if (poll) {
@@ -735,13 +777,18 @@ export function createTracker({
     if (called) {
       call.input = data.input
       // A question is reported once its form is up.
-      if (call.name === "question" && !worker) return
+      if (call.name === "question" && !worker) {
+        call.held = true
+        return
+      }
     } else {
       tools.delete(key)
     }
     const fields = { tool_name: toolName(call.name), tool_use_id: key, tool_input: toolInput(call.name, call.input) }
     if (called) return report("PreToolUse", fields)
     const failed = type === "session.tool.failed"
+    // It never was on the screen: it was refused, or answered in the web app while another one was.
+    if (call.held) report("PreToolUse", { ...fields, archive_only: true })
     report(failed ? "PostToolUseFailure" : "PostToolUse", {
       ...fields,
       tool_response: contentText(data.content) || undefined,
@@ -800,7 +847,7 @@ export function createTracker({
       case "session.execution.interrupted":
         running.delete(id)
         // Only now can a result that waited for the end of this turn start one.
-        for (const result of results.values()) if (result.sessionID === id) result.at = Date.now()
+        keepResults(id, type === "session.execution.interrupted" ? RESUME_MS : RESULT_MS)
         break
     }
 
@@ -1424,11 +1471,15 @@ export function bindKeys(ctx) {
   let footer
   ctx.ui.slot({ append: "prompt.footer", render: (input) => { footer = input; return null } })
 
-  const clear = () => ctx.keymap.dispatch("prompt.clear")
+  // A form can open before Yinz hears of it. There, this clears the answer and then dismisses it.
+  const clear = () => {
+    if (ctx.keymap.mode?.current() !== "form") ctx.keymap.dispatch("prompt.clear")
+  }
   // After a "!", OpenCode would run the prompt as a shell command. Only a key press leaves that
-  // mode. In the normal mode, the same key could interrupt a turn.
+  // mode. In the normal mode, the same key could interrupt a turn, and without the focus on the
+  // composer it could reject a permission request.
   const leaveShellMode = () => {
-    if (footer?.mode === "shell") ctx.renderer.keyInput.processParsedKey(ESCAPE)
+    if (footer?.mode === "shell" && focusedPrompt(ctx)) ctx.renderer.keyInput.processParsedKey(ESCAPE)
   }
   const submit = (deadline) => {
     // Nothing is submitted while something else, such as a permission request, has the focus.
@@ -1439,8 +1490,9 @@ export function bindKeys(ctx) {
     }
     // OpenCode does not submit while suggestions are open.
     ctx.keymap.dispatch("prompt.autocomplete.hide")
-    // It would then send one of its own commands to the model as text.
-    const command = footer?.mode !== "shell" && terminalCommand(ctx, text)
+    // It would then send one of its own commands to the model as text. In the answer to a question
+    // that has just appeared, the same text is not a command.
+    const command = footer?.mode !== "shell" && focusedPrompt(ctx) && terminalCommand(ctx, text)
     if (command) {
       clear()
       ctx.keymap.dispatch(command.id)
@@ -1508,7 +1560,9 @@ export default {
     const eager = env.YINZ_AGENT_PANE === "1" && env.YINZ_OPENCODE_EAGER_SESSION !== "0"
     // Loading the plugin again must not undo a model that was chosen since the launch.
     const options = globalThis[LAUNCHED] ? undefined : launchOptions(env)
-    const prompt = options && route.type === "home" ? openingPrompt(process.argv) : undefined
+    let prompt = options && route.type === "home" ? openingPrompt(process.argv) : undefined
+    /** OpenCode shows its home screen until it has found the conversation. */
+    const continues = !!options && route.type === "home" && process.argv.some((arg) => arg === "--continue" || arg === "-c")
     /** Conversations opened here, and what removes those that stay unused. */
     const opened = new Map()
     let shown = route.type === "session" ? route.sessionID : undefined
@@ -1518,13 +1572,15 @@ export default {
     let offline = false
     let creating = prompt !== undefined || opensConversation(env, process.argv, route)
     /** Yinz sends prompts as soon as it knows the conversation, so choose the model before that. */
-    let choosing = !!options && (creating || !!shown)
+    let choosing = !!options && (creating || !!shown || continues)
     const atHome = (route = ctx.ui.router.current()) => eager && !!shown && !stay && route.type === "home"
     const tracker = createTracker({
       ctx, send: sender.send, state: handoff?.state,
       opening: (route) => choosing || (creating && route.type === "home") || atHome(route),
       fresh: (id) => opened.has(id), offer: createOffers({ ctx }),
       permissionDelay: process.argv.includes("--auto") ? AUTO_APPROVAL_MS : APPROVAL_MS,
+      // A request takes the focus from the composer, unless OpenCode answers it.
+      unasked: () => !!focusedPrompt(ctx),
     })
     const unlisten = ctx.data.listen(({ details }) => {
       if (details?.type === "server.connected" && offline) quietly(goBack)
@@ -1553,15 +1609,43 @@ export default {
     /** With a model to choose first, OpenCode must not send the opening prompt by itself. */
     async function openWithPrompt() {
       const location = placeOf(ctx)
-      const { id, request } = ctx.data.session.create({ ...(location && { location }) })
-      ctx.ui.router.navigate({ type: "session", sessionID: id })
+      const { id, request } = shown ? { id: shown } : ctx.data.session.create({ ...(location && { location }) })
+      if (!shown) ctx.ui.router.navigate({ type: "session", sessionID: id })
       await request
       await choose(id)
       choosing = false
+      // OpenCode may have filled it in already.
+      if (focusedPrompt(ctx)?.plainText === prompt) quietly(() => ctx.keymap.dispatch("prompt.clear"))
       await sendPrompt(ctx, id, prompt)
     }
 
+    /**
+     * Take the opening prompt of a resumed conversation from OpenCode, which sends it as soon as it
+     * can. It sends nothing without a model, and empties the composer when it does. Until one of the
+     * two tells, look again: the prompt must not be sent twice.
+     */
+    async function takePrompt() {
+      for (const start = Date.now(); !stopped && Date.now() - start < RESUMED_MS;) {
+        const route = ctx.ui.router.current()
+        if (route.type === "session") {
+          shown = route.sessionID
+          const text = route.prompt?.text
+          const composer = focusedPrompt(ctx)
+          if (!text) return
+          if (composer ? composer.plainText === text : !ctx.ui.model.current()) {
+            prompt = text
+            // Without it in the route, OpenCode does not send it.
+            ctx.ui.router.navigate({ type: "session", sessionID: shown })
+            return
+          }
+          if (composer) return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    }
+
     async function launch() {
+      if (continues || (options && shown)) await takePrompt()
       if (prompt !== undefined) return openWithPrompt().catch(warn("Opening prompt not sent"))
       if (creating || unused) {
         const id = await open(unused)

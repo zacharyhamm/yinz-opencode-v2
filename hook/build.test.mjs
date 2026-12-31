@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 import { build, withoutComments } from "../scripts/build-provider.mjs"
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
@@ -38,4 +42,17 @@ test("leaving out comments changes nothing else", async () => {
 test("a comment never takes the code after it along", () => {
   const source = "// head\n\n/** a */ const x = 1\nconst y = 2\n/** b */\nconst z = 3\n"
   assert.equal(withoutComments(source), "// head\n\n/** a */ const x = 1\nconst y = 2\nconst z = 3\n")
+})
+
+test("the script also works through a symlink to the repository", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yinz-opencode-build-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const root = fileURLToPath(new URL("../", import.meta.url))
+  for (const path of ["hook/index.js", "hook/tui.js", "scripts/build-provider.mjs", "provider.base.json"]) {
+    cpSync(join(root, path), join(dir, "real", path))
+  }
+  writeFileSync(join(dir, "real/provider.json"), "old")
+  symlinkSync(join(dir, "real"), join(dir, "link"))
+  execFileSync(process.execPath, [join(dir, "link/scripts/build-provider.mjs")])
+  assert.ok(readFileSync(join(dir, "real/provider.json"), "utf8") === build())
 })

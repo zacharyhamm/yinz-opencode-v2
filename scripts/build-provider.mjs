@@ -1,5 +1,5 @@
 // Writes provider.json from provider.base.json and the files in hook/. Run after editing either.
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
 const root = new URL("../", import.meta.url)
@@ -24,7 +24,8 @@ export function build() {
   return JSON.stringify({ ...JSON.parse(read("provider.base.json")), hooks: ["index.js", "tui.js"].map(hook) }, null, 2) + "\n"
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in the URL only.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const json = build()
   if (Buffer.byteLength(json) > 65_536) throw new Error("provider.json exceeds 65,536 bytes")
   writeFileSync(new URL("provider.json", root), json)

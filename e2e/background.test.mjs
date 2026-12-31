@@ -86,6 +86,20 @@ suite("background work", { permissions: allow }, (scenario) => {
     await pane.agrees()
   })
 
+  scenario("a result that waits in an interrupted conversation soon stops to count", async ({ spawn, model, api }) => {
+    const pane = await spawn()
+    const g = gate()
+    model.on("B5-KID", say("kid is done"))
+    model.on("B5-TOP", subagent("B5-KID", { background: true }), hold(g))
+    await pane.prompt("B5-TOP", { wait: false })
+    await g.reached
+    const { session } = await pane.status()
+    await until(async () => (await api("GET", `/session/${session}/inbox`)).length, "the result", { explain: pane.describe })
+    await api("POST", `/session/${session}/interrupt`)
+    await pane.agrees(session, { timeout: 6_000 })
+    g.open()
+  })
+
   scenario("leaving a conversation leaves its work behind, and returning finds it", async ({ spawn, model }) => {
     const pane = await spawn()
     const g = gate()

@@ -9,7 +9,8 @@ Linux. It does not support OpenCode v1.
 
 ## Install
 
-You need Git and Rust. Yinz downloads this repository, and builds the plugin when it first loads it.
+You need Git and Rust 1.95 or later, which is newer than what many Linux distributions have. Yinz
+downloads this repository, and builds the plugin when it first loads it.
 
 1. Add the plugin to `~/.config/yinz/config.kdl`. Put each line in the block of that name if you
    already have one.
@@ -57,6 +58,9 @@ yinz plugins reload opencode
 
 Then restart OpenCode. Each version has its own path, so set `plugin` again after an update.
 
+If you run OpenCode on other machines over SSH, run the first three commands there too, and restart
+OpenCode there. Yinz does not update the hook on other machines.
+
 ## Use
 
 ```sh
@@ -100,7 +104,8 @@ The `auto` and `skip` permission modes both start OpenCode with `--auto`.
   after an `@` mention, or approve a permission request. Without the current hook, prompts are typed
   but not submitted, so install the hook again and restart OpenCode after an [update](#update).
 - **`--auto`.** OpenCode briefly asks before it approves by itself. The hook therefore reports such a
-  request only after 3 seconds, or at once if OpenCode marks it as one for a person.
+  request only after 3 seconds, or at once if OpenCode marks it as one for a person. OpenCode's own
+  "auto accept" setting works in the same way.
 - **Subagents** count as part of the conversation that started them.
 
 ## Develop
@@ -134,7 +139,7 @@ After a change:
 node scripts/build-provider.mjs
 node --test hook/
 cargo test --locked
-cargo build --release --locked --bin yinz-opencode
+cargo build --release --locked --bin yinz-opencode --target-dir target
 yinz hooks install --agent ./plugin.kdl
 yinz plugins reload opencode
 ```
@@ -142,7 +147,7 @@ yinz plugins reload opencode
 ### End-to-end tests
 
 ```sh
-cargo build --release --locked --bin yinz-opencode
+cargo build --release --locked --bin yinz-opencode --target-dir target
 node --test e2e/
 ```
 

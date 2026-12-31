@@ -2,6 +2,7 @@
 name = "yinz-opencode"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95" # What the SDK needs. The README names it too.
 description = "OpenCode v2 agent provider for Yinz"
 publish = false
 

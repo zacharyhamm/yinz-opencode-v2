@@ -42,7 +42,7 @@ function fixture(route = { type: "home" }) {
   const tracker = createTracker({
     ctx, send: (hook) => sent.push(JSON.parse(JSON.stringify(hook))),
     permissionDelay: 20, busyDelay: 20, opening: (route) => route.type === "home" && state.opening,
-    fresh: (id) => state.fresh === id, offer: (wait, conversation) => state.offer?.(wait, conversation),
+    unasked: () => state.unasked, fresh: (id) => state.fresh === id, offer: (wait, conversation) => state.offer?.(wait, conversation),
   })
   let serial = 0
   const event = (type, data, location) => tracker.handle({ id: `evt_${++serial}`, type, data, location })
@@ -251,6 +251,32 @@ test("message-scoped questions match the right form even when answered in revers
   assert.notEqual(questions[0].tool_use_id, questions[2].tool_use_id)
 })
 
+test("the result of a question that was never on the screen still has its call", async () => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  f.take()
+  const sessionID = "ses_a"
+  const names = () => f.take().map((h) => [h.hook_event_name, !!h.archive_only, h.tool_input])
+  const failed = (id) => f.event("session.tool.failed", { sessionID, assistantMessageID: "m", id, error: { message: "refused" } })
+  f.call(sessionID, "refused", "question", "bad", "m")
+  failed("refused")
+  assert.deepEqual(names(), [["PreToolUse", true, "bad"], ["PostToolUseFailure", false, "bad"]])
+
+  // Two at once, and the web app answers the one behind.
+  for (const id of ["front", "behind"]) {
+    f.call(sessionID, id, "question", id, "m")
+    f.event("form.created", { form: { id, sessionID, metadata: { kind: "question", tool: { id, messageID: "m" } } } })
+  }
+  for (const id of ["behind", "front"]) {
+    f.event("form.replied", { id, sessionID })
+    f.event("session.tool.success", { sessionID, assistantMessageID: "m", id })
+  }
+  assert.deepEqual(names(), [
+    ["PreToolUse", false, "front"], ["PreToolUse", true, "behind"], ["PostToolUse", true, "behind"],
+    ["ElicitationResult", false, undefined], ["PostToolUse", false, "front"],
+  ])
+})
+
 test("missing message IDs match only one unambiguous call in the requesting session", async () => {
   const f = await conversation()
   f.create("ses_kid", "ses_a")
@@ -353,6 +379,22 @@ test("automatic approval never asks for a person", async () => {
   f.event("permission.replied", { sessionID: "ses_a", requestID: "p1", reply: "once" })
   await sleep(40)
   assert.deepEqual(f.sent, [])
+})
+
+test("a request that OpenCode does not show is left to its own approval", async () => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  f.take()
+  f.state.unasked = true
+  f.ask("ses_a", "slow")
+  await sleep(100)
+  f.reply("ses_a", "slow")
+  assert.deepEqual(f.sent, [])
+  f.ask("ses_a", "shown late")
+  await sleep(50)
+  f.state.unasked = false
+  await sleep(40)
+  assert.deepEqual(f.names(), ["PermissionRequest"])
 })
 
 test("a second approval stays in the background until the first is answered", async () => {
@@ -488,6 +530,35 @@ test("an OpenCode without location forms still becomes idle", async () => {
   f.tracker.sync()
   await sleep(0)
   assert.deepEqual(f.names(), ["SessionStart"])
+})
+
+test("a form of the location is found after a failed read, which is not repeated without end", async () => {
+  const f = await conversation()
+  const form = { id: "m", sessionID: "global", title: "helper", fields: [{ title: "Name" }] }
+  let reads = 0
+  let broken = true
+  f.session.form.sync = async (id) => {
+    if (id !== "global") return
+    reads++
+    if (broken) throw new Error("ECONNRESET")
+    f.forms.set("global", [form])
+  }
+  const poll = async (times) => {
+    for (let i = 0; i < times; i++) {
+      f.tracker.sync()
+      await sleep(0)
+    }
+  }
+  f.event("server.connected")
+  await poll(2)
+  broken = false
+  await poll(2)
+  assert.deepEqual(f.names(), ["Elicitation"])
+  broken = true
+  reads = 0
+  f.event("server.connected")
+  await poll(12)
+  assert.equal(reads, 5)
 })
 
 test("a subagent's tools are archived and its requests wait in the parent", async () => {
@@ -1147,6 +1218,26 @@ test("returning from a plugin page restores a running turn and its foreground wa
   assert.ok(f.sent.every((h) => !h.archive_only && h.turn_id === turn))
 })
 
+test("returning from a plugin page to the home screen still shows a form that waits there", async () => {
+  const f = fixture()
+  f.tracker.sync()
+  await sleep(0)
+  const form = { id: "m", sessionID: "global", title: "helper", fields: [{ title: "Name" }] }
+  f.forms.set("global", [form])
+  f.event("form.created", { form }, { directory: "/work" })
+  f.state.route = { type: "plugin", name: "stats" }
+  f.tracker.sync()
+  f.take()
+  f.state.route = { type: "home" }
+  f.tracker.sync()
+  await sleep(0)
+  f.tracker.sync()
+  assert.deepEqual(f.names(), ["SessionStart", "Elicitation"])
+  f.take()
+  f.event("form.replied", { id: "m", sessionID: "global" }, { directory: "/work" })
+  assert.deepEqual(f.names(), ["SessionStart"])
+})
+
 test("returning after a hidden reconnect cannot resurrect an offline ending from stale TUI status", async () => {
   const f = await conversation()
   f.prompt("ses_a", "go")
@@ -1344,7 +1435,7 @@ test("the clear key leaves shell mode, and presses Escape only there", async () 
     keymap: { layer: (factory) => { layer = factory() }, dispatch: (id) => { calls.push(id); if (calls.length > 4) text = "" } },
     renderer: {
       keyInput: { processParsedKey: (key) => { calls.push(key.name); footer.mode = "normal" } },
-      get currentFocusedRenderable() { return { plainText: text } },
+      get currentFocusedRenderable() { return { plainText: text, traits: { role: "prompt" } } },
     },
   })
   const [command] = layer.commands
@@ -1358,6 +1449,58 @@ test("the clear key leaves shell mode, and presses Escape only there", async () 
   command.run()
   await sleep(200)
   assert.deepEqual(calls, ["dialog", "prompt.clear", "prompt.clear"])
+})
+
+test("Yinz's keys leave a form and a permission request alone", async () => {
+  const calls = []
+  const composer = { plainText: "/new", traits: { role: "prompt" } }
+  const screen = { mode: "base", focused: composer }
+  let layer
+  bindKeys({
+    ui: { slot: (claim) => claim.render({ mode: screen.input }), dialog: { clear() {} } },
+    keymap: {
+      layer: (factory) => { layer = factory() }, dispatch: (id) => calls.push(id), mode: { current: () => screen.mode },
+      commands: () => [{ id: "session.new", slash: { name: "new" } }],
+    },
+    renderer: {
+      keyInput: { processParsedKey: (key) => calls.push(key.name) },
+      get currentFocusedRenderable() { return screen.focused },
+    },
+  })
+  const [clear, submit] = layer.commands
+  const press = async (key) => {
+    key.run()
+    await sleep(200)
+    return calls.splice(0)
+  }
+  assert.deepEqual(await press(clear), ["prompt.clear", "prompt.clear"])
+  assert.deepEqual(await press(submit), ["prompt.autocomplete.hide", "prompt.clear", "session.new"])
+  // The answer to a question that opened just before the keys.
+  Object.assign(screen, { mode: "form", focused: { plainText: "/new" } })
+  assert.deepEqual(await press(clear), [])
+  assert.deepEqual(await press(submit), ["prompt.autocomplete.hide", "prompt.submit"])
+})
+
+test("the clear key does not reject a permission request that opens in shell mode", async () => {
+  const calls = []
+  let layer
+  const screen = { focused: undefined }
+  bindKeys({
+    ui: { slot: (claim) => claim.render({ mode: "shell" }), dialog: { clear() {} } },
+    keymap: { layer: (factory) => { layer = factory() }, dispatch() {} },
+    renderer: {
+      keyInput: { processParsedKey: (key) => calls.push(key.name) },
+      get currentFocusedRenderable() { return screen.focused },
+    },
+  })
+  layer.commands[0].run()
+  await sleep(200)
+  assert.deepEqual(calls, [])
+  // A dialog gives the focus back a moment after it was closed.
+  layer.commands[0].run()
+  screen.focused = { plainText: "", traits: { role: "prompt" } }
+  await sleep(200)
+  assert.deepEqual(calls, ["escape"])
 })
 
 test("only a fresh pane that Yinz launched opens a conversation", () => {
@@ -1736,6 +1879,68 @@ test("an opening prompt that cannot be sent is not lost in silence", async (t) =
   await shutdown()
 })
 
+test("the opening prompt of a resumed conversation waits for the model, and is never sent twice", async (t) => {
+  const model = { providerID: "mock", modelID: "m0" }
+  const composer = (plainText) => ({ traits: { role: "prompt" }, plainText })
+  for (const [what, loaded, before, after, expected] of [
+    ["no model and no composer yet", undefined, undefined, undefined, ["mock/m1", "prompt hi"]],
+    ["filled in", model, composer("hi"), undefined, ["mock/m1", "prompt.clear", "prompt hi"]],
+    ["filled in a moment later", model, undefined, composer("hi"), ["mock/m1", "prompt.clear", "prompt hi"]],
+    ["sent by OpenCode", model, composer(""), undefined, ["mock/m1"]],
+    ["sent by OpenCode a moment later", model, undefined, composer(""), ["mock/m1"]],
+  ]) {
+    const f = screenFixture()
+    const calls = []
+    f.screen.route = { type: "session", sessionID: "ses_r", prompt: { text: "hi" } }
+    f.ctx.ui.model.current = () => loaded
+    f.ctx.renderer.currentFocusedRenderable = before
+    f.ctx.keymap = { layer() {}, dispatch: (id) => calls.push(id) }
+    f.client.model = { list: async () => ({ data: [{ providerID: "mock", id: "m1" }] }) }
+    f.client.session.switchModel = async ({ sessionID, model }) => {
+      assert.equal(sessionID, "ses_r")
+      calls.push(`${model.providerID}/${model.id}`)
+    }
+    f.client.session.prompt = async ({ sessionID, text }) => {
+      assert.equal(sessionID, "ses_r")
+      calls.push(`prompt ${text}`)
+    }
+    const start = await launched(t, f, ["--session", "ses_r", "--prompt=hi"])
+    const shutdown = start()
+    // OpenCode may send it right after the plugin is loaded.
+    if (!after) assert.equal(!f.screen.route.prompt, expected.length > 1, what)
+    await sleep(20)
+    if (after) {
+      assert.deepEqual(calls, [], what)
+      f.ctx.renderer.currentFocusedRenderable = after
+    }
+    await sleep(50)
+    assert.deepEqual(calls, expected, what)
+    assert.equal(f.created.length, 0)
+    f.ctx.renderer.isDestroyed = true
+    await shutdown()
+  }
+})
+
+test("the opening prompt waits for the model if --continue finds its conversation late", async (t) => {
+  const f = screenFixture()
+  const calls = []
+  f.ctx.keymap = { layer() {}, dispatch: (id) => calls.push(id) }
+  f.client.model = { list: async () => ({ data: [{ providerID: "mock", id: "m1" }] }) }
+  f.client.session.switchModel = async ({ sessionID }) => { calls.push(`model ${sessionID}`) }
+  f.client.session.prompt = async ({ sessionID, text }) => { calls.push(`prompt ${sessionID} ${text}`) }
+  const start = await launched(t, f, ["--continue", "--prompt=hi"])
+  const shutdown = start()
+  await sleep(50)
+  assert.deepEqual(calls, [])
+  f.screen.route = { type: "session", sessionID: "ses_r", prompt: { text: "hi" } }
+  await sleep(50)
+  assert.equal(f.screen.route.prompt, undefined)
+  assert.deepEqual(calls, ["model ses_r", "prompt ses_r hi"])
+  assert.equal(f.created.length, 0)
+  f.ctx.renderer.isDestroyed = true
+  await shutdown()
+})
+
 test("a reload during the launch still chooses the model, one after it does not", async (t) => {
   const f = screenFixture()
   const switched = []
@@ -1936,6 +2141,58 @@ test("a result that waited for the end of a long turn still has time to start it
   assert.deepEqual(f.sent, [])
 })
 
+test("a result that waits in an interrupted conversation soon stops to count, and stays so", async (t) => {
+  const f = await conversation()
+  f.prompt("ses_a", "go")
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: result("ses_kid") })
+  f.event("session.execution.interrupted", { sessionID: "ses_a" })
+  // OpenCode's own Escape key goes on with it at once.
+  assert.deepEqual(work(f.take()).at(-1), ["Interrupt", "ses_kid"])
+  const now = Date.now
+  t.after(() => { Date.now = now })
+  Date.now = () => now() + 2_500
+  f.tracker.sync()
+  assert.deepEqual(work(f.take()), [["BackgroundWork", "ended"]])
+  f.client.session.inbox = { list: async () => [{ id: "msg_r", ...result("ses_kid") }] }
+  f.client.experimental = { job: { list: async () => [] } }
+  f.event("server.connected", {})
+  await sleep(20)
+  f.tracker.sync()
+  assert.deepEqual(work(f.sent), [])
+})
+
+test("a result does not count for long if the end of its conversation's turn was missed", async (t) => {
+  const f = await conversation()
+  f.client.session.inbox = { list: async () => [{ id: "msg_r", ...result("ses_kid") }] }
+  f.client.experimental = { job: { list: async () => [] } }
+  f.prompt("ses_a", "go")
+  f.event("session.inbox.enqueued", { sessionID: "ses_a", inboxID: "msg_r", item: result("ses_kid") })
+  f.event("server.connected", {})
+  await sleep(20)
+  f.tracker.sync()
+  assert.deepEqual(work(f.take()).at(-1), ["SessionStart", "ses_kid"])
+  const now = Date.now
+  t.after(() => { Date.now = now })
+  Date.now = () => now() + 2_500
+  f.tracker.sync()
+  assert.deepEqual(work(f.sent), [["BackgroundWork", "ended"]])
+})
+
+test("a result that already waits in a conversation that is opened does not count for long", async (t) => {
+  const f = await conversation()
+  f.client.session.inbox = { list: async () => [{ id: "msg_r", ...result("ses_kid") }] }
+  f.client.experimental = { job: { list: async () => [] } }
+  f.event("server.connected", {})
+  await sleep(20)
+  f.tracker.sync()
+  assert.equal(work(f.take()).at(-1)[1], "ses_kid")
+  const now = Date.now
+  t.after(() => { Date.now = now })
+  Date.now = () => now() + 2_500
+  f.tracker.sync()
+  assert.deepEqual(work(f.sent), [["BackgroundWork", "ended"]])
+})
+
 test("a list that was read too early revives no result, and an event keeps what a list said", async () => {
   const f = await conversation()
   const inbox = Promise.withResolvers()
@@ -2039,7 +2296,7 @@ test("the composer's watcher sees drafts, attachments of text, shell mode and Yi
 test("the submit key runs the terminal's own commands instead of sending them to the model", () => {
   const dispatched = []
   let bindings
-  const composer = { plainText: "" }
+  const composer = { plainText: "", traits: { role: "prompt" } }
   const ctx = {
     ui: { slot() {}, dialog: { clear() {} } }, renderer: { currentFocusedRenderable: composer },
     keymap: {
