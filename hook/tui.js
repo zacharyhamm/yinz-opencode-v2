@@ -1383,6 +1383,9 @@ export async function chooseModel(ctx, sessionID, { model: wanted, effort }, wai
 export async function sendPrompt(ctx, sessionID, text, wait = 2_000) {
   const { session, command, skill } = ctx.client
   const location = placeOf(ctx)
+  const [, name, input] = /^\/(\S+)\s?([^]*)$/.exec(text) ?? []
+  const own = ownCommand(ctx, name, true)
+  if (own) return ctx.keymap.dispatch(own.id, input)
   const list = async (api) => {
     try {
       return (await api.list(location && { location }))?.data ?? []
@@ -1404,7 +1407,6 @@ export async function sendPrompt(ctx, sessionID, text, wait = 2_000) {
     .map(([, name]) => ids.has(name) ? name : name.replace(/[.,;:!?)\]}'"]+$/, ""))
   const attached = [...new Set(mentions)].filter((id) => ids.has(id)).map((id) => ({ id }))
   const prompt = { sessionID, text, ...(attached.length && { skills: attached }) }
-  const [, name, input] = /^\/(\S+)\s?([^]*)$/.exec(text) ?? []
   if (commands.some((command) => command.name === name)) await session.command({ ...prompt, name, text: input })
   else await session.prompt(prompt)
 }
@@ -1448,12 +1450,16 @@ export function watchComposer(ctx, report, delay = DRAFT_MS) {
   }
 }
 
+/** The terminal's own command of this name, such as `/new`, or `/rename`, which takes arguments. */
+function ownCommand(ctx, name, takesArguments) {
+  return name && ctx.keymap?.commands?.().find(({ slash }) =>
+    slash && !!slash.arguments === takesArguments && (slash.name === name || slash.aliases?.includes(name)))
+}
+
 /** The terminal's own command, such as `/new`, that a composer with this text would run. */
 function terminalCommand(ctx, text) {
-  const name = /^\/(\S+)$/.exec(text?.trim() ?? "")?.[1]
   // OpenCode finds those that take arguments by itself.
-  return name && ctx.keymap.commands?.().find(({ slash }) =>
-    slash && !slash.arguments && (slash.name === name || slash.aliases?.includes(name)))
+  return ownCommand(ctx, /^\/(\S+)$/.exec(text?.trim() ?? "")?.[1], false)
 }
 
 /**
@@ -1633,20 +1639,42 @@ export default {
           const composer = focusedPrompt(ctx)
           if (!text) return
           if (composer ? composer.plainText === text : !ctx.ui.model.current()) {
-            prompt = text
+            // OpenCode sends no blank one either, but would choose its own model for it.
+            if (text.trim()) prompt = text
             // Without it in the route, OpenCode does not send it.
             ctx.ui.router.navigate({ type: "session", sessionID: shown })
             return
           }
           if (composer) return
         }
-        await new Promise((resolve) => setTimeout(resolve, 5))
+        await nextLook()
       }
+    }
+
+    /**
+     * Wait a moment, but not once a composer gets the focus. If its models are loaded, OpenCode sends
+     * the prompt from there as soon as the server answers, which can take less than this moment.
+     */
+    const nextLook = () => new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        ctx.renderer?.off?.("focused_renderable", done)
+        resolve()
+      }
+      const timer = setTimeout(done, 5)
+      ctx.renderer?.on?.("focused_renderable", done)
+    })
+
+    /** Like OpenCode, leave a prompt that could not be sent in the composer. */
+    function keepPrompt(error) {
+      warn("Opening prompt not sent")(error)
+      const composer = focusedPrompt(ctx)
+      if (composer && !composer.plainText) quietly(() => composer.insertText(prompt))
     }
 
     async function launch() {
       if (continues || (options && shown)) await takePrompt()
-      if (prompt !== undefined) return openWithPrompt().catch(warn("Opening prompt not sent"))
+      if (prompt !== undefined) return openWithPrompt().catch(keepPrompt)
       if (creating || unused) {
         const id = await open(unused)
         if (id && options && !stopped) await choose(id)

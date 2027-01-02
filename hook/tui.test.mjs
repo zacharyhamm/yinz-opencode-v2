@@ -1871,10 +1871,13 @@ test("an opening prompt that cannot be sent is not lost in silence", async (t) =
   f.client.session.switchModel = async () => {}
   f.client.session.prompt = async () => { throw new Error("offline") }
   f.ctx.data.session.create = () => ({ id: "ses_p", request: Promise.resolve() })
+  const composer = { traits: { role: "prompt" }, plainText: "", insertText(text) { this.plainText += text } }
+  f.ctx.renderer.currentFocusedRenderable = composer
   const start = await launched(t, f, ["--prompt=hi"])
   const shutdown = start()
   await sleep(50)
   assert.deepEqual(f.toasts.map(({ title, message }) => [title, message]), [["Opening prompt not sent", "offline"]])
+  assert.equal(composer.plainText, "hi")
   f.ctx.renderer.isDestroyed = true
   await shutdown()
 })
@@ -1937,6 +1940,54 @@ test("the opening prompt waits for the model if --continue finds its conversatio
   assert.equal(f.screen.route.prompt, undefined)
   assert.deepEqual(calls, ["model ses_r", "prompt ses_r hi"])
   assert.equal(f.created.length, 0)
+  f.ctx.renderer.isDestroyed = true
+  await shutdown()
+})
+
+test("a blank opening prompt of a resumed conversation is taken from OpenCode, but not sent", async (t) => {
+  const f = screenFixture()
+  const calls = []
+  f.screen.route = { type: "session", sessionID: "ses_r", prompt: { text: " \n" } }
+  f.client.model = { list: async () => ({ data: [{ providerID: "mock", id: "m1" }] }) }
+  f.client.session.switchModel = async () => { calls.push("model") }
+  f.client.session.prompt = async () => { calls.push("prompt") }
+  const start = await launched(t, f, ["--session", "ses_r", "--prompt= \n"])
+  const shutdown = start()
+  await sleep(50)
+  assert.deepEqual(calls, ["model"])
+  assert.equal(f.screen.route.prompt, undefined)
+  f.ctx.renderer.isDestroyed = true
+  await shutdown()
+})
+
+test("the opening prompt is taken as soon as --continue shows its conversation", async (t) => {
+  const f = screenFixture()
+  const calls = []
+  const listeners = new Set()
+  f.ctx.ui.model.current = () => ({ providerID: "mock", modelID: "m0" })
+  f.ctx.keymap = { layer() {}, dispatch: (id) => calls.push(id) }
+  f.ctx.renderer.on = (event, listener) => { if (event === "focused_renderable") listeners.add(listener) }
+  f.ctx.renderer.off = (_, listener) => listeners.delete(listener)
+  f.client.model = { list: async () => ({ data: [{ providerID: "mock", id: "m1" }] }) }
+  f.client.session.switchModel = async ({ sessionID }) => { calls.push(`model ${sessionID}`) }
+  f.client.session.prompt = async ({ sessionID, text }) => { calls.push(`prompt ${sessionID} ${text}`) }
+  const start = await launched(t, f, ["--continue", "--prompt=hi"])
+  const shutdown = start()
+  await sleep(50)
+  // With its models loaded, OpenCode sends the prompt once the server has answered.
+  const composer = { traits: { role: "prompt" }, plainText: "hi" }
+  f.screen.route = { type: "session", sessionID: "ses_r", prompt: { text: "hi" } }
+  f.ctx.renderer.currentFocusedRenderable = composer
+  for (const listener of listeners) listener(composer)
+  // No timer runs in between: one that looks every few ms can come too late.
+  for (let i = 0; i < 10; i++) await undefined
+  if (f.screen.route.prompt) {
+    composer.plainText = ""
+    calls.push("sent by OpenCode")
+  }
+  await sleep(50)
+  assert.deepEqual(calls, ["model ses_r", "prompt.clear", "prompt ses_r hi"])
+  assert.equal(listeners.size, 0)
   f.ctx.renderer.isDestroyed = true
   await shutdown()
 })
@@ -2402,6 +2453,27 @@ test("an opening prompt runs a command and attaches skills, as in OpenCode's com
   assert.deepEqual(await send("/review"), ["command", { name: "review", text: "" }])
   assert.deepEqual(await send("/unknown x"), ["prompt", { text: "/unknown x" }])
   assert.deepEqual(await send("use @knit, @a.b and me@knit @knit"), ["prompt", { text: "use @knit, @a.b and me@knit @knit", skills: [{ id: "knit" }, { id: "a.b" }] }])
+})
+
+test("an opening prompt runs the terminal's own commands that take arguments", async () => {
+  const calls = []
+  const ctx = {
+    data: { location: { default: () => undefined } },
+    client: {
+      command: { list: async () => ({ data: [{ name: "review" }] }) }, skill: { list: async () => ({ data: [] }) },
+      session: { command: async ({ name }) => { calls.push(["command", name]) }, prompt: async ({ text }) => { calls.push(["prompt", text]) } },
+    },
+    keymap: {
+      dispatch: (...args) => { calls.push(args) },
+      commands: () => [{ id: "app.exit" }, { id: "session.new", slash: { name: "new" } },
+        { id: "session.rename", slash: { name: "rename", arguments: true } },
+        { id: "session.aside", slash: { name: "btw", aliases: ["side"], arguments: true } }],
+    },
+  }
+  for (const text of ["/rename A new title", "/side why?", "/new", "/review it", "rename it"]) await sendPrompt(ctx, "ses_a", text)
+  assert.deepEqual(calls, [
+    ["session.rename", "A new title"], ["session.aside", "why?"], ["prompt", "/new"], ["command", "review"], ["prompt", "rename it"],
+  ])
 })
 
 test("forms that a list of questions cannot express stay in the terminal", () => {
